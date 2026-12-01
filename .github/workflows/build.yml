@@ -175,7 +175,8 @@ jobs:
           ls dist/*.apk >/dev/null 2>&1 || { echo "::error::没有 release APK，检查签名 secrets"; exit 1; }
           cat > notes.md << EOF
           基于 sing-box v1.14.4 的 SFA，去掉 \`LocalResolver\` 中的 \`DnsResolver.FLAG_NO_RETRY\`，
-          避免 HyperOS/MIUI 追加的 114.114.114.114 被系统解析器随机选中。原因和改动见 README。
+          避免 HyperOS/MIUI 追加的 114.114.114.114 被系统解析器随机选中；
+          并声明备份时不进受限模式，Google 备份不再杀掉运行中的 VPN（Android 16+）。原因和改动见 README。
 
           提交：${GITHUB_SHA}
 
