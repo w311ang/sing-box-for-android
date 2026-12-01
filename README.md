@@ -26,13 +26,31 @@ HyperOS / MIUI 会在 `system_server` 里（`miui-connectivity-service.jar` 的 
 
 ## 改动
 
-只有一处：`app/src/main/java/io/nekohasekai/sfa/bg/LocalResolver.kt` 中三次 `DnsResolver` 调用的 flags，从 `DnsResolver.FLAG_NO_RETRY` 改为 `0`：
+### 1. 去掉 NO_RETRY
+
+`app/src/main/java/io/nekohasekai/sfa/bg/LocalResolver.kt` 中三次 `DnsResolver` 调用的 flags，从 `DnsResolver.FLAG_NO_RETRY` 改为 `0`：
 
 - `exchange()` 中的 `rawQuery`
 - `lookup()` 中指定类型的 `query`
 - `lookup()` 中不指定类型的 `query`
 
 副作用：上游服务器不通时，系统解析器会重试并依次尝试下一个，单次查询可能变慢（受系统的超时和重试次数控制）。
+
+### 2. 备份时不进受限模式（不再被 Google 备份杀掉）
+
+`app/src/main/AndroidManifest.xml` 的 `<application>` 中声明：
+
+```xml
+<property
+    android:name="android.app.backup.PROPERTY_USE_RESTRICTED_BACKUP_MODE"
+    android:value="false" />
+```
+
+原因：Google 备份（Auto Backup）做完整备份时，系统默认以"受限模式"拉起应用，备份结束后必须杀掉进程来重置这个状态（`BackupAgentConnectionManager.unbindAgent` → `killApplicationProcess`），正在运行的 VPN 也会随之断开，记录为 `SIGNALED 9`、无 description。由 GMS 主动发起的备份不检查应用是否在前台，所以 VPN 开着也照杀。
+
+Android 16 起应用可以通过上述属性选择不进受限模式（见 Google issue [381899617](https://issuetracker.google.com/issues/381899617)），此时备份代理直接在运行中的进程里执行，备份后不杀进程，备份照常进行。没有声明时，`targetSdk ≥ 36` 的应用由备份通道（GMS）下发的名单决定，`targetSdk < 36` 一律进受限模式。Android 15 及以下忽略该属性。
+
+备份内容不变（仍只有 `profiles.db`、`settings.db`、`configs`）。不进受限模式时会正常加载 `Application`，`onCreate` 中没有自动启动 VPN 等副作用。
 
 包名仍是 `io.nekohasekai.sfa`。自行签名的 APK 与官方版签名不同，需要先卸载官方版（数据会丢失，请先导出配置）。
 

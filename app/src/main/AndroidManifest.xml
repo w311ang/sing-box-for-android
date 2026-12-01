@@ -46,6 +46,16 @@
         android:theme="@style/AppTheme"
         tools:targetApi="31">
 
+        <!--
+            Back up without restricted mode (Android 16+). In restricted mode the system kills the
+            app process after each full backup (Google/Auto Backup), which also tears down a running
+            VPN. With this set to false the backup agent runs in the live process and nothing is
+            killed. Ignored on older Android versions.
+        -->
+        <property
+            android:name="android.app.backup.PROPERTY_USE_RESTRICTED_BACKUP_MODE"
+            android:value="false" />
+
         <activity
             android:name=".compose.MainActivity"
             android:exported="true"
