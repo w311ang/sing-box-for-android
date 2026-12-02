@@ -1,0 +1,624 @@
+From 629219567906e083ca1650cc2f1b41071271704b Mon Sep 17 00:00:00 2001
+From: w311ang <w311ang@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 12:58:17 +0800
+Subject: [PATCH] ping: deliver ICMP errors on unprivileged Linux sockets
+
+Datagram ICMP ("ping") sockets never return Time Exceeded or Destination
+Unreachable through the normal receive path, so the unprivileged
+direct ICMP flow dropped the client's TTL and could not support
+traceroute/mtr (e.g. on Android, where sing-box cannot open raw sockets).
+
+Enable IP_RECVERR/IPV6_RECVERR on unprivileged sockets. When a read
+reports a pending ICMP error, drain MSG_ERRQUEUE and rebuild each entry
+(sock_extended_err + offender address + quoted echo request) into the
+ICMP error message a raw socket would have received, restoring the
+original destination from a per-socket sequence map. Destination then
+rewrites it with the existing rewriteICMPv4Error/rewriteICMPv6Error,
+and the client's TTL/hop limit is now passed through unconditionally.
+
+Add opt-in integration tests (SING_TUN_TEST_INTERFACE) that bind to a
+real interface and check the first hop, a normal echo reply and a full
+trace.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ping/destination.go               |  25 ++--
+ ping/errqueue_linux_test.go       | 142 +++++++++++++++++++
+ ping/socket_errqueue_linux.go     | 220 ++++++++++++++++++++++++++++++
+ ping/socket_errqueue_other.go     |  11 ++
+ ping/socket_linux_unprivileged.go |  74 ++++++++--
+ ping/socket_unix.go               |   8 ++
+ 6 files changed, 462 insertions(+), 18 deletions(-)
+ create mode 100644 ping/errqueue_linux_test.go
+ create mode 100644 ping/socket_errqueue_linux.go
+ create mode 100644 ping/socket_errqueue_other.go
+
+diff --git a/ping/destination.go b/ping/destination.go
+index 007e639..67ed5bd 100644
+--- a/ping/destination.go
++++ b/ping/destination.go
+@@ -305,7 +305,20 @@ func (d *Destination) readIPv4(buffer *buf.Buffer) bool {
+ 		}
+ 		addr = addr.Unmap()
+ 		icmpHdr := header.ICMPv4(buffer.Bytes())
+-		if icmpHdr.Type() != header.ICMPv4EchoReply {
++		switch icmpHdr.Type() {
++		case header.ICMPv4EchoReply:
++		case header.ICMPv4TimeExceeded, header.ICMPv4DstUnreachable:
++			// Rebuilt from the socket error queue by UnprivilegedConn.
++			ipHdr := header.IPv4(buffer.ExtendHeader(header.IPv4MinimumSize))
++			ipHdr.Encode(&header.IPv4Fields{
++				SrcAddr:     addr,
++				DstAddr:     netip.IPv4Unspecified(),
++				Protocol:    uint8(header.ICMPv4ProtocolNumber),
++				TTL:         uint8(ttl),
++				TotalLength: uint16(buffer.Len()),
++			})
++			return d.rewriteICMPv4Error(ipHdr, header.ICMPv4(ipHdr.Payload()))
++		default:
+ 			return false
+ 		}
+ 		clientSource, originalIdent, loaded := d.requests.take(requestKey{
+@@ -475,10 +488,7 @@ func (d *Destination) WritePacket(packet *buf.Buffer) error {
+ 		wireICMP := header.ICMPv4(wirePayload)
+ 		wireICMP.SetIdent(key.wireIdentifier)
+ 		wireICMP.SetChecksum(header.ICMPv4Checksum(wireICMP, 0))
+-		ttl := -1
+-		if !d.conn.isLinuxUnprivileged() {
+-			ttl = int(ipHdr.TTL())
+-		}
++		ttl := int(ipHdr.TTL())
+ 		d.logger.TraceContext(d.ctx, "write ICMPv4 echo request from ", source, " to ", destination, " id ", icmpHdr.Ident(), " seq ", icmpHdr.Sequence())
+ 		err := d.conn.writeTo(wirePayload, destination, ttl)
+ 		if err != nil {
+@@ -512,10 +522,7 @@ func (d *Destination) WritePacket(packet *buf.Buffer) error {
+ 			Dst:    ipHdr.DestinationAddressSlice(),
+ 		}))
+ 	}
+-	hopLimit := -1
+-	if !d.conn.isLinuxUnprivileged() {
+-		hopLimit = int(ipHdr.HopLimit())
+-	}
++	hopLimit := int(ipHdr.HopLimit())
+ 	d.logger.TraceContext(d.ctx, "write ICMPv6 echo request from ", source, " to ", destination, " id ", icmpHdr.Ident(), " seq ", icmpHdr.Sequence())
+ 	err := d.conn.writeTo(wirePayload, destination, hopLimit)
+ 	if err != nil {
+diff --git a/ping/errqueue_linux_test.go b/ping/errqueue_linux_test.go
+new file mode 100644
+index 0000000..6ebb145
+--- /dev/null
++++ b/ping/errqueue_linux_test.go
+@@ -0,0 +1,142 @@
++//go:build linux
++
++package ping_test
++
++import (
++	"context"
++	"net/netip"
++	"os"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-tun/gtcpip/checksum"
++	"github.com/sagernet/sing-tun/gtcpip/header"
++	"github.com/sagernet/sing-tun/ping"
++	"github.com/sagernet/sing/common/buf"
++	"github.com/sagernet/sing/common/logger"
++
++	"github.com/stretchr/testify/require"
++	"golang.org/x/sys/unix"
++)
++
++// These tests need a real multi-hop path. Set SING_TUN_TEST_INTERFACE to an
++// interface with internet access (the socket is bound to it, which also
++// bypasses a VPN on Android) and optionally SING_TUN_TEST_TARGET.
++func traceTestSetup(t *testing.T) (func(network, address string, conn syscall.RawConn) error, netip.Addr) {
++	iface := os.Getenv("SING_TUN_TEST_INTERFACE")
++	if iface == "" {
++		t.Skip("SING_TUN_TEST_INTERFACE not set")
++	}
++	target := netip.MustParseAddr("1.1.1.1")
++	if value := os.Getenv("SING_TUN_TEST_TARGET"); value != "" {
++		target = netip.MustParseAddr(value)
++	}
++	controlFunc := func(network, address string, conn syscall.RawConn) error {
++		var bindErr error
++		err := conn.Control(func(fd uintptr) {
++			bindErr = unix.BindToDevice(int(fd), iface)
++		})
++		if err != nil {
++			return err
++		}
++		return bindErr
++	}
++	return controlFunc, target
++}
++
++func buildEchoRequestTTL(source, destination netip.Addr, identifier, sequence uint16, ttl uint8) *buf.Buffer {
++	packet := buildEchoRequest(source, destination, identifier, sequence)
++	ipHdr := header.IPv4(packet.Bytes())
++	ipHdr.SetTTL(ttl)
++	ipHdr.SetChecksum(0)
++	ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
++	return packet
++}
++
++func connectUnprivileged(t *testing.T, controlFunc func(string, string, syscall.RawConn) error, writer ping.PacketWriter) *ping.Destination {
++	destination, err := ping.ConnectDestination(context.Background(), logger.NOP(), controlFunc, netip.IPv4Unspecified(), writer, 30*time.Second)
++	require.NoError(t, err)
++	t.Cleanup(func() { destination.Close() })
++	return destination
++}
++
++func awaitPacket(t *testing.T, writer *channelWriter) header.IPv4 {
++	select {
++	case packet := <-writer.packets:
++		ipHdr := header.IPv4(packet)
++		require.True(t, ipHdr.IsValid(len(packet)))
++		require.True(t, ipHdr.IsChecksumValid())
++		return ipHdr
++	case <-time.After(5 * time.Second):
++		t.Fatal("no ICMP packet received")
++		return nil
++	}
++}
++
++func TestUnprivilegedTimeExceeded(t *testing.T) {
++	controlFunc, target := traceTestSetup(t)
++	client := netip.MustParseAddr("172.19.0.2")
++	writer := &channelWriter{packets: make(chan []byte, 16)}
++	destination := connectUnprivileged(t, controlFunc, writer)
++
++	require.NoError(t, destination.WritePacket(buildEchoRequestTTL(client, target, 0x4242, 7, 1)))
++	ipHdr := awaitPacket(t, writer)
++	icmpHdr := header.ICMPv4(ipHdr.Payload())
++	require.Equal(t, header.ICMPv4TimeExceeded, icmpHdr.Type())
++	require.Equal(t, client, ipHdr.DestinationAddr())
++	require.NotEqual(t, target, ipHdr.SourceAddr())
++	require.Equal(t, uint16(0xffff), checksum.Checksum(icmpHdr, 0), "outer ICMP checksum")
++
++	innerIPHdr := header.IPv4(icmpHdr.Payload())
++	require.Equal(t, client, innerIPHdr.SourceAddr())
++	require.Equal(t, target, innerIPHdr.DestinationAddr())
++	innerICMP := header.ICMPv4(innerIPHdr[innerIPHdr.HeaderLength():])
++	require.Equal(t, header.ICMPv4Echo, innerICMP.Type())
++	require.Equal(t, uint16(0x4242), innerICMP.Ident())
++	require.Equal(t, uint16(7), innerICMP.Sequence())
++	t.Logf("hop 1: %s", ipHdr.SourceAddr())
++}
++
++func TestUnprivilegedEchoStillWorks(t *testing.T) {
++	controlFunc, target := traceTestSetup(t)
++	client := netip.MustParseAddr("172.19.0.2")
++	writer := &channelWriter{packets: make(chan []byte, 16)}
++	destination := connectUnprivileged(t, controlFunc, writer)
++
++	require.NoError(t, destination.WritePacket(buildEchoRequestTTL(client, target, 0x5151, 1, 64)))
++	ipHdr := awaitPacket(t, writer)
++	icmpHdr := header.ICMPv4(ipHdr.Payload())
++	require.Equal(t, header.ICMPv4EchoReply, icmpHdr.Type())
++	require.Equal(t, target, ipHdr.SourceAddr())
++	require.Equal(t, client, ipHdr.DestinationAddr())
++	require.Equal(t, uint16(0x5151), icmpHdr.Ident())
++}
++
++func TestUnprivilegedTrace(t *testing.T) {
++	controlFunc, target := traceTestSetup(t)
++	client := netip.MustParseAddr("172.19.0.2")
++	writer := &channelWriter{packets: make(chan []byte, 16)}
++	destination := connectUnprivileged(t, controlFunc, writer)
++
++	var hops int
++	for ttl := uint8(1); ttl <= 30; ttl++ {
++		require.NoError(t, destination.WritePacket(buildEchoRequestTTL(client, target, 0x6363, uint16(ttl), ttl)))
++		select {
++		case packet := <-writer.packets:
++			ipHdr := header.IPv4(packet)
++			icmpHdr := header.ICMPv4(ipHdr.Payload())
++			t.Logf("ttl %2d: %-15s type %d", ttl, ipHdr.SourceAddr(), icmpHdr.Type())
++			if icmpHdr.Type() == header.ICMPv4EchoReply {
++				require.Equal(t, target, ipHdr.SourceAddr())
++				require.Greater(t, hops, 0)
++				return
++			}
++			require.Equal(t, header.ICMPv4TimeExceeded, icmpHdr.Type())
++			hops++
++		case <-time.After(2 * time.Second):
++			t.Logf("ttl %2d: *", ttl)
++		}
++	}
++	t.Fatal("target not reached within 30 hops")
++}
+diff --git a/ping/socket_errqueue_linux.go b/ping/socket_errqueue_linux.go
+new file mode 100644
+index 0000000..7ce27a9
+--- /dev/null
++++ b/ping/socket_errqueue_linux.go
+@@ -0,0 +1,220 @@
++//go:build linux
++
++package ping
++
++import (
++	"encoding/binary"
++	"errors"
++	"net/netip"
++	"unsafe"
++
++	"github.com/sagernet/sing-tun/gtcpip/header"
++	"github.com/sagernet/sing/common/buf"
++
++	"golang.org/x/sys/unix"
++)
++
++// Datagram ICMP ("ping") sockets do not deliver ICMP errors such as Time
++// Exceeded through the normal receive path. With IP_RECVERR/IPV6_RECVERR
++// enabled the kernel queues them on the socket error queue instead, together
++// with a sock_extended_err describing the error and the address of the router
++// that sent it. readErrorQueue drains that queue and rebuilds every entry into
++// the ICMP error message a raw socket would have received, so the regular
++// error rewriting in Destination can hand it back to the client.
++
++const sizeofSockExtendedErr = int(unsafe.Sizeof(unix.SockExtendedErr{}))
++
++func enableRecvErr(fd int, isIPv6 bool) error {
++	if !isIPv6 {
++		return unix.SetsockoptInt(fd, unix.IPPROTO_IP, unix.IP_RECVERR, 1)
++	}
++	return unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_RECVERR, 1)
++}
++
++// readErrorQueue reports whether any entry was dequeued, even if none of them
++// could be turned into a response, so the caller can tell a reported ICMP
++// error apart from a real socket failure.
++func (c *UnprivilegedConn) readErrorQueue(sock *unprivilegedSocket, identifier uint16) ([]*unprivilegedResponse, bool) {
++	rawConn, err := sock.conn.SyscallConn()
++	if err != nil {
++		return nil, false
++	}
++	var drained bool
++	isIPv6 := c.destination.Is6()
++	headerSize := header.ICMPv4MinimumSize + header.IPv4MinimumSize
++	if isIPv6 {
++		headerSize = header.ICMPv6MinimumSize + header.IPv6MinimumSize
++	}
++	var responses []*unprivilegedResponse
++	for {
++		buffer := buf.NewSize(maxICMPPacketSize)
++		oob := make([]byte, 1024)
++		var (
++			n, oobn int
++			readErr error
++		)
++		err = rawConn.Read(func(fd uintptr) bool {
++			n, oobn, _, _, readErr = unix.Recvmsg(int(fd), buffer.FreeBytes()[headerSize:], oob, unix.MSG_ERRQUEUE|unix.MSG_DONTWAIT)
++			return true
++		})
++		if err == nil {
++			err = readErr
++		}
++		if err != nil {
++			buffer.Release()
++			if errors.Is(err, unix.EINTR) {
++				continue
++			}
++			return responses, drained
++		}
++		drained = true
++		buffer.Truncate(headerSize + n)
++		response, ok := buildErrorResponse(sock, identifier, buffer, oob[:oobn], isIPv6)
++		if !ok {
++			buffer.Release()
++			continue
++		}
++		responses = append(responses, response)
++	}
++}
++
++func buildErrorResponse(sock *unprivilegedSocket, identifier uint16, buffer *buf.Buffer, oob []byte, isIPv6 bool) (*unprivilegedResponse, bool) {
++	extendedErr, offender, ok := parseExtendedErr(oob, isIPv6)
++	if !ok {
++		return nil, false
++	}
++	packet := buffer.Bytes()
++	if !isIPv6 {
++		if extendedErr.Origin != unix.SO_EE_ORIGIN_ICMP {
++			return nil, false
++		}
++		if extendedErr.Type != uint8(header.ICMPv4TimeExceeded) && extendedErr.Type != uint8(header.ICMPv4DstUnreachable) {
++			return nil, false
++		}
++		innerICMP := header.ICMPv4(packet[header.ICMPv4MinimumSize+header.IPv4MinimumSize:])
++		if len(innerICMP) < header.ICMPv4MinimumSize || innerICMP.Type() != header.ICMPv4Echo {
++			return nil, false
++		}
++		destination, loaded := sock.takeDestination(innerICMP.Sequence())
++		if !loaded {
++			return nil, false
++		}
++		// The kernel replaces the identifier with the socket's port; restore ours.
++		innerICMP.SetIdentWithChecksumUpdate(identifier)
++		innerIPHdr := header.IPv4(packet[header.ICMPv4MinimumSize:])
++		innerIPHdr.Encode(&header.IPv4Fields{
++			TotalLength: uint16(header.IPv4MinimumSize + len(innerICMP)),
++			TTL:         1,
++			Protocol:    uint8(header.ICMPv4ProtocolNumber),
++			SrcAddr:     netip.IPv4Unspecified(),
++			DstAddr:     destination,
++		})
++		innerIPHdr.SetChecksum(^innerIPHdr.CalculateChecksum())
++		icmpHdr := header.ICMPv4(packet)
++		clear(icmpHdr[:header.ICMPv4MinimumSize])
++		icmpHdr.SetType(header.ICMPv4Type(extendedErr.Type))
++		icmpHdr.SetCode(header.ICMPv4Code(extendedErr.Code))
++		if extendedErr.Type == uint8(header.ICMPv4DstUnreachable) && extendedErr.Code == uint8(header.ICMPv4FragmentationNeeded) {
++			binary.BigEndian.PutUint16(icmpHdr[6:], uint16(extendedErr.Info))
++		}
++		icmpHdr.SetChecksum(header.ICMPv4Checksum(icmpHdr, 0))
++	} else {
++		if extendedErr.Origin != unix.SO_EE_ORIGIN_ICMP6 {
++			return nil, false
++		}
++		if extendedErr.Type != uint8(header.ICMPv6TimeExceeded) && extendedErr.Type != uint8(header.ICMPv6DstUnreachable) {
++			return nil, false
++		}
++		innerICMP := header.ICMPv6(packet[header.ICMPv6MinimumSize+header.IPv6MinimumSize:])
++		if len(innerICMP) < header.ICMPv6MinimumSize || innerICMP.Type() != header.ICMPv6EchoRequest {
++			return nil, false
++		}
++		destination, loaded := sock.takeDestination(innerICMP.Sequence())
++		if !loaded {
++			return nil, false
++		}
++		innerICMP.SetIdentWithChecksumUpdate(identifier)
++		innerIPHdr := header.IPv6(packet[header.ICMPv6MinimumSize:])
++		innerIPHdr.Encode(&header.IPv6Fields{
++			PayloadLength:     uint16(len(innerICMP)),
++			TransportProtocol: header.ICMPv6ProtocolNumber,
++			HopLimit:          1,
++			SrcAddr:           netip.IPv6Unspecified(),
++			DstAddr:           destination,
++		})
++		icmpHdr := header.ICMPv6(packet)
++		clear(icmpHdr[:header.ICMPv6MinimumSize])
++		icmpHdr.SetType(header.ICMPv6Type(extendedErr.Type))
++		icmpHdr.SetCode(header.ICMPv6Code(extendedErr.Code))
++		// The checksum is recomputed by Destination once both addresses are known.
++	}
++	// Keep TTL/hop limit control messages, drop the extended error itself so the
++	// small control buffers used by Destination are not overrun.
++	cmsg := stripControlMessage(oob, isIPv6)
++	cmsgBuffer := buf.NewSize(len(cmsg))
++	copy(cmsgBuffer.Extend(len(cmsg)), cmsg)
++	return &unprivilegedResponse{
++		Buffer: buffer,
++		Cmsg:   cmsgBuffer,
++		Addr:   offender,
++	}, true
++}
++
++func stripControlMessage(oob []byte, isIPv6 bool) []byte {
++	level, typ := int32(unix.IPPROTO_IP), int32(unix.IP_RECVERR)
++	if isIPv6 {
++		level, typ = unix.IPPROTO_IPV6, unix.IPV6_RECVERR
++	}
++	result := make([]byte, 0, len(oob))
++	for offset := 0; offset+unix.SizeofCmsghdr <= len(oob); {
++		cmsgHeader := (*unix.Cmsghdr)(unsafe.Pointer(&oob[offset]))
++		length := int(cmsgHeader.Len)
++		if length < unix.SizeofCmsghdr || offset+length > len(oob) {
++			break
++		}
++		space := min(unix.CmsgSpace(length-unix.SizeofCmsghdr), len(oob)-offset)
++		if cmsgHeader.Level != level || cmsgHeader.Type != typ {
++			result = append(result, oob[offset:offset+space]...)
++		}
++		offset += space
++	}
++	return result
++}
++
++func parseExtendedErr(oob []byte, isIPv6 bool) (unix.SockExtendedErr, netip.Addr, bool) {
++	messages, err := unix.ParseSocketControlMessage(oob)
++	if err != nil {
++		return unix.SockExtendedErr{}, netip.Addr{}, false
++	}
++	level, typ := int32(unix.IPPROTO_IP), int32(unix.IP_RECVERR)
++	if isIPv6 {
++		level, typ = unix.IPPROTO_IPV6, unix.IPV6_RECVERR
++	}
++	for _, message := range messages {
++		if message.Header.Level != level || message.Header.Type != typ {
++			continue
++		}
++		data := message.Data
++		if len(data) < sizeofSockExtendedErr {
++			continue
++		}
++		extendedErr := *(*unix.SockExtendedErr)(unsafe.Pointer(&data[0]))
++		offender := data[sizeofSockExtendedErr:]
++		var address netip.Addr
++		if !isIPv6 {
++			// struct sockaddr_in: family(2) port(2) addr(4)
++			if len(offender) < 8 || binary.NativeEndian.Uint16(offender) != unix.AF_INET {
++				continue
++			}
++			address = netip.AddrFrom4([4]byte(offender[4:8]))
++		} else {
++			// struct sockaddr_in6: family(2) port(2) flowinfo(4) addr(16) scope_id(4)
++			if len(offender) < 24 || binary.NativeEndian.Uint16(offender) != unix.AF_INET6 {
++				continue
++			}
++			address = netip.AddrFrom16([16]byte(offender[8:24]))
++		}
++		return extendedErr, address, true
++	}
++	return unix.SockExtendedErr{}, netip.Addr{}, false
++}
+diff --git a/ping/socket_errqueue_other.go b/ping/socket_errqueue_other.go
+new file mode 100644
+index 0000000..9321e76
+--- /dev/null
++++ b/ping/socket_errqueue_other.go
+@@ -0,0 +1,11 @@
++//go:build !linux
++
++package ping
++
++func enableRecvErr(fd int, isIPv6 bool) error {
++	return nil
++}
++
++func (c *UnprivilegedConn) readErrorQueue(sock *unprivilegedSocket, identifier uint16) ([]*unprivilegedResponse, bool) {
++	return nil, false
++}
+diff --git a/ping/socket_linux_unprivileged.go b/ping/socket_linux_unprivileged.go
+index 3f5c827..096ff5d 100644
+--- a/ping/socket_linux_unprivileged.go
++++ b/ping/socket_linux_unprivileged.go
+@@ -23,6 +23,27 @@ type unprivilegedSocket struct {
+ 	conn        *net.UDPConn
+ 	writeAccess sync.Mutex
+ 	lastTTL     int
++
++	// Errors read from the socket error queue only carry the ICMP part of the
++	// original request, so remember where each sequence number was sent to.
++	destinationAccess sync.Mutex
++	destinations      map[uint16]netip.Addr
++}
++
++func (s *unprivilegedSocket) storeDestination(sequence uint16, destination netip.Addr) {
++	s.destinationAccess.Lock()
++	s.destinations[sequence] = destination
++	s.destinationAccess.Unlock()
++}
++
++func (s *unprivilegedSocket) takeDestination(sequence uint16) (netip.Addr, bool) {
++	s.destinationAccess.Lock()
++	defer s.destinationAccess.Unlock()
++	destination, loaded := s.destinations[sequence]
++	if loaded {
++		delete(s.destinations, sequence)
++	}
++	return destination, loaded
+ }
+ 
+ type UnprivilegedConn struct {
+@@ -126,8 +147,9 @@ func (c *UnprivilegedConn) WriteTo(b []byte, destination netip.Addr, ttl int) (n
+ 			return 0, err
+ 		}
+ 		sock = &unprivilegedSocket{
+-			conn:    packetConn.(*net.UDPConn),
+-			lastTTL: -1,
++			conn:         packetConn.(*net.UDPConn),
++			lastTTL:      -1,
++			destinations: make(map[uint16]netip.Addr),
+ 		}
+ 		c.mapping[identifier] = sock
+ 		go c.fetchResponse(sock, identifier)
+@@ -149,6 +171,9 @@ func (c *UnprivilegedConn) WriteTo(b []byte, destination netip.Addr, ttl int) (n
+ 	}
+ 	if !c.destination.Is6() {
+ 		destination = destination.Unmap()
++		sock.storeDestination(header.ICMPv4(b).Sequence(), destination)
++	} else {
++		sock.storeDestination(header.ICMPv6(b).Sequence(), destination)
+ 	}
+ 	n, err = sock.conn.WriteToUDPAddrPort(b, netip.AddrPortFrom(destination, 0))
+ 	sock.writeAccess.Unlock()
+@@ -173,7 +198,25 @@ func (c *UnprivilegedConn) fetchResponse(sock *unprivilegedSocket, identifier ui
+ 		if err != nil {
+ 			buffer.Release()
+ 			cmsgBuffer.Release()
+-			return
++			if E.IsTimeout(err) || E.IsClosed(err) {
++				return
++			}
++			// With IP_RECVERR a pending ICMP error is reported as a read error
++			// (e.g. EHOSTUNREACH); the details are on the error queue.
++			responses, drained := c.readErrorQueue(sock, identifier)
++			if !drained {
++				return
++			}
++			for i, response := range responses {
++				if !c.deliver(response) {
++					for _, remaining := range responses[i+1:] {
++						remaining.Buffer.Release()
++						remaining.Cmsg.Release()
++					}
++					return
++				}
++			}
++			continue
+ 		}
+ 		buffer.Truncate(n)
+ 		cmsgBuffer.Truncate(oobN)
+@@ -182,25 +225,38 @@ func (c *UnprivilegedConn) fetchResponse(sock *unprivilegedSocket, identifier ui
+ 				icmpHdr := header.ICMPv4(buffer.Bytes())
+ 				icmpHdr.SetIdent(identifier)
+ 				icmpHdr.SetChecksum(header.ICMPv4Checksum(icmpHdr, 0))
++				if icmpHdr.Type() == header.ICMPv4EchoReply {
++					sock.takeDestination(icmpHdr.Sequence())
++				}
+ 			} else {
+ 				icmpHdr := header.ICMPv6(buffer.Bytes())
+ 				icmpHdr.SetIdent(identifier)
++				if icmpHdr.Type() == header.ICMPv6EchoReply {
++					sock.takeDestination(icmpHdr.Sequence())
++				}
+ 			}
+ 		}
+-		select {
+-		case c.receiveChan <- &unprivilegedResponse{
++		if !c.deliver(&unprivilegedResponse{
+ 			Buffer: buffer,
+ 			Cmsg:   cmsgBuffer,
+ 			Addr:   addr.Addr(),
+-		}:
+-		case <-c.ctx.Done():
+-			buffer.Release()
+-			cmsgBuffer.Release()
++		}) {
+ 			return
+ 		}
+ 	}
+ }
+ 
++func (c *UnprivilegedConn) deliver(response *unprivilegedResponse) bool {
++	select {
++	case c.receiveChan <- response:
++		return true
++	case <-c.ctx.Done():
++		response.Buffer.Release()
++		response.Cmsg.Release()
++		return false
++	}
++}
++
+ func (c *UnprivilegedConn) removeConn(sock *unprivilegedSocket, identifier uint16) {
+ 	c.mappingAccess.Lock()
+ 	mappedSock, loaded := c.mapping[identifier]
+diff --git a/ping/socket_unix.go b/ping/socket_unix.go
+index 056a8cc..0e5fdd6 100644
+--- a/ping/socket_unix.go
++++ b/ping/socket_unix.go
+@@ -69,6 +69,14 @@ func listenPacket(privileged bool, controlFunc control.Func, destination netip.A
+ 			return nil, E.Cause(err, "setsockopt()")
+ 		}
+ 	}
++	if !privileged {
++		// Datagram ICMP sockets only report Time Exceeded / Unreachable
++		// through the error queue.
++		err = enableRecvErr(fd, destination.Is6())
++		if err != nil {
++			return nil, E.Cause(err, "setsockopt()")
++		}
++	}
+ 
+ 	bindAddress := netip.IPv4Unspecified()
+ 	if destination.Is6() {
+-- 
+2.56.1
+

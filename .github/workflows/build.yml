@@ -1,10 +1,11 @@
-# 移植自 SagerNet/sing-box v1.14.4 的 .github/workflows/build.yml
+# 移植自 SagerNet/sing-box v1.14.7 的 .github/workflows/build.yml
 # （build_android_library + build_android 两个 job），改为在 SFA 仓库中运行。
+# 编译 libbox 前，把 patches/sing-tun/*.patch 打到 sing-box 依赖的 sing-tun 上。
 name: Build
 
 on:
   push:
-    branches: [no-retry-1.14.4]
+    branches: [icmp-recverr-1.14.7]
   workflow_dispatch:
     inputs:
       publish:
@@ -13,9 +14,9 @@ on:
         default: false
 
 env:
-  SING_BOX_REF: v1.14.4
-  RELEASE_TAG: 1.14.4-no-retry
-  GO_VERSION: 1.26.10
+  SING_BOX_REF: v1.14.7
+  RELEASE_TAG: 1.14.7-icmp
+  GO_VERSION: 1.26.11
 
 jobs:
   build_android_library:
@@ -50,6 +51,26 @@ jobs:
       - name: Set tag
         # build_libbox 通过 git describe 读取版本号
         run: git tag "$SING_BOX_REF" -f
+      - name: Checkout patches
+        uses: actions/checkout@v5
+        with:
+          path: sfa-patches
+          sparse-checkout: patches
+      - name: Patch sing-tun
+        # 复制 go.mod 固定版本的 sing-tun，打补丁后用绝对路径 replace（gomobile 需要绝对路径）
+        run: |-
+          set -euo pipefail
+          go mod download github.com/sagernet/sing-tun
+          src=$(go list -m -f '{{.Dir}}' github.com/sagernet/sing-tun)
+          dst="$RUNNER_TEMP/sing-tun"
+          cp -r "$src" "$dst"
+          chmod -R u+w "$dst"
+          for patch in "$GITHUB_WORKSPACE"/sfa-patches/patches/sing-tun/*.patch; do
+            echo "applying $(basename "$patch")"
+            (cd "$dst" && git apply --verbose "$patch")
+          done
+          go mod edit -replace "github.com/sagernet/sing-tun=$dst"
+          go list -m github.com/sagernet/sing-tun
       - name: Build library
         run: |-
           make lib_install
@@ -174,14 +195,17 @@ jobs:
         run: |-
           ls dist/*.apk >/dev/null 2>&1 || { echo "::error::没有 release APK，检查签名 secrets"; exit 1; }
           cat > notes.md << EOF
-          基于 sing-box v1.14.4 的 SFA，去掉 \`LocalResolver\` 中的 \`DnsResolver.FLAG_NO_RETRY\`，
-          避免 HyperOS/MIUI 追加的 114.114.114.114 被系统解析器随机选中；
-          并声明备份时不进受限模式，Google 备份不再杀掉运行中的 VPN（Android 16+）。原因和改动见 README。
+          基于 sing-box v1.14.7 的 SFA：
+          - sing-tun 打补丁（\`patches/sing-tun\`）：非特权 ICMP socket 读取错误队列（IP_RECVERR），
+            direct 出站转发客户端 TTL 并回送 Time Exceeded / Unreachable，traceroute / mtr 可用；
+          - 去掉 \`LocalResolver\` 中的 \`DnsResolver.FLAG_NO_RETRY\`，
+            避免 HyperOS/MIUI 追加的 114.114.114.114 被系统解析器随机选中；
+          - 声明备份时不进受限模式，Google 备份不再杀掉运行中的 VPN（Android 16+）。原因和改动见 README。
 
           提交：${GITHUB_SHA}
 
-          - \`SFA-1.14.4-*.apk\`：Android 7+
-          - \`SFA-1.14.4-legacy-android-5-*.apk\`：Android 5/6
+          - \`SFA-1.14.7-*.apk\`：Android 7+
+          - \`SFA-1.14.7-legacy-android-5-*.apk\`：Android 5/6
 
           与官方版签名不同，需要先卸载官方版（请先导出配置）。
           EOF
