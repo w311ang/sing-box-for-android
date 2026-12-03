@@ -1,6 +1,6 @@
 # 移植自 SagerNet/sing-box v1.14.7 的 .github/workflows/build.yml
 # （build_android_library + build_android 两个 job），改为在 SFA 仓库中运行。
-# 编译 libbox 前，把 patches/sing-tun/*.patch 打到 sing-box 依赖的 sing-tun 上。
+# 编译 libbox 前，把 patches/<模块>/*.patch 打到 sing-box 依赖的 github.com/sagernet/<模块> 上。
 name: Build
 
 on:
@@ -56,21 +56,27 @@ jobs:
         with:
           path: sfa-patches
           sparse-checkout: patches
-      - name: Patch sing-tun
-        # 复制 go.mod 固定版本的 sing-tun，打补丁后用绝对路径 replace（gomobile 需要绝对路径）
+      - name: Patch dependencies
+        # patches/<name>/*.patch 打到 github.com/sagernet/<name>（go.mod 固定的版本）的副本上，
+        # 再用绝对路径 replace（gomobile 需要绝对路径）
         run: |-
           set -euo pipefail
-          go mod download github.com/sagernet/sing-tun
-          src=$(go list -m -f '{{.Dir}}' github.com/sagernet/sing-tun)
-          dst="$RUNNER_TEMP/sing-tun"
-          cp -r "$src" "$dst"
-          chmod -R u+w "$dst"
-          for patch in "$GITHUB_WORKSPACE"/sfa-patches/patches/sing-tun/*.patch; do
-            echo "applying $(basename "$patch")"
-            (cd "$dst" && git apply --verbose "$patch")
+          for dir in "$GITHUB_WORKSPACE"/sfa-patches/patches/*/; do
+            name=$(basename "$dir")
+            module="github.com/sagernet/$name"
+            go mod download "$module"
+            src=$(go list -m -f '{{.Dir}}' "$module")
+            dst="$RUNNER_TEMP/patched/$name"
+            mkdir -p "$(dirname "$dst")"
+            cp -r "$src" "$dst"
+            chmod -R u+w "$dst"
+            for patch in "$dir"*.patch; do
+              echo "$module: applying $(basename "$patch")"
+              (cd "$dst" && git apply --verbose "$patch")
+            done
+            go mod edit -replace "$module=$dst"
+            go list -m "$module"
           done
-          go mod edit -replace "github.com/sagernet/sing-tun=$dst"
-          go list -m github.com/sagernet/sing-tun
       - name: Build library
         run: |-
           make lib_install
@@ -198,6 +204,8 @@ jobs:
           基于 sing-box v1.14.7 的 SFA：
           - sing-tun 打补丁（\`patches/sing-tun\`）：非特权 ICMP socket 读取错误队列（IP_RECVERR），
             direct 出站转发客户端 TTL 并回送 Time Exceeded / Unreachable，traceroute / mtr 可用；
+          - sing 打补丁（\`patches/sing\`）：\`bind_interface\` 在平台网卡列表里找不到时（如 \`lo\`）
+            退回按名字 SO_BINDTODEVICE，wg 入站可以只监听回环；
           - 去掉 \`LocalResolver\` 中的 \`DnsResolver.FLAG_NO_RETRY\`，
             避免 HyperOS/MIUI 追加的 114.114.114.114 被系统解析器随机选中；
           - 声明备份时不进受限模式，Google 备份不再杀掉运行中的 VPN（Android 16+）。原因和改动见 README。

@@ -1,0 +1,131 @@
+From 1d850e5eb36e42569da553fe0ab4a21fbca88bf2 Mon Sep 17 00:00:00 2001
+From: w311ang <w311ang@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 13:03:05 +0800
+Subject: [PATCH] control: fall back to SO_BINDTODEVICE when the finder does
+ not know the interface
+
+On Android the platform interface finder only lists network-backed interfaces and apps targeting API 30+ cannot enumerate links via netlink, so binding to "lo" failed with "no such network interface" (e.g. a WireGuard endpoint with bind_interface: lo never came up). Let the kernel resolve the name with SO_BINDTODEVICE instead, and only fail if that fails too.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ common/control/bind_linux.go      |  9 +++-
+ common/control/bind_linux_test.go | 87 +++++++++++++++++++++++++++++++
+ 2 files changed, 95 insertions(+), 1 deletion(-)
+ create mode 100644 common/control/bind_linux_test.go
+
+diff --git a/common/control/bind_linux.go b/common/control/bind_linux.go
+index 87a6482..1c07bc7 100644
+--- a/common/control/bind_linux.go
++++ b/common/control/bind_linux.go
+@@ -21,7 +21,14 @@ func bindToInterface(conn syscall.RawConn, network string, address string, finde
+ 				}
+ 				iif, err := finder.ByName(interfaceName)
+ 				if err != nil {
+-					return err
++					// The finder may only know part of the interfaces (on Android
++					// the platform reports network-backed ones, so "lo" is missing).
++					// Let the kernel resolve the name instead of failing.
++					bindErr := unix.BindToDevice(int(fd), interfaceName)
++					if bindErr != nil {
++						return E.Errors(err, bindErr)
++					}
++					return nil
+ 				}
+ 				interfaceIndex = iif.Index
+ 			}
+diff --git a/common/control/bind_linux_test.go b/common/control/bind_linux_test.go
+new file mode 100644
+index 0000000..6140561
+--- /dev/null
++++ b/common/control/bind_linux_test.go
+@@ -0,0 +1,87 @@
++package control
++
++import (
++	"context"
++	"net"
++	"syscall"
++	"testing"
++
++	E "github.com/sagernet/sing/common/exceptions"
++
++	"golang.org/x/sys/unix"
++)
++
++// blindFinder knows no interfaces at all, like the Android platform finder
++// (network-backed interfaces only, and apps cannot enumerate links via
++// netlink since Android 11, so "lo" is never found).
++type blindFinder struct {
++	*DefaultInterfaceFinder
++}
++
++func (f blindFinder) ByName(name string) (*Interface, error) {
++	return nil, E.New("no such network interface")
++}
++
++func boundDevice(t *testing.T, conn net.PacketConn) string {
++	t.Helper()
++	rawConn, err := conn.(syscall.Conn).SyscallConn()
++	if err != nil {
++		t.Fatal(err)
++	}
++	var (
++		device    string
++		deviceErr error
++	)
++	err = rawConn.Control(func(fd uintptr) {
++		device, deviceErr = unix.GetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE)
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if deviceErr != nil {
++		t.Fatal(deviceErr)
++	}
++	return device
++}
++
++func listenBound(finder InterfaceFinder, name string) (net.PacketConn, error) {
++	listenConfig := net.ListenConfig{Control: BindToInterface(finder, name, -1)}
++	return listenConfig.ListenPacket(context.Background(), "udp4", "0.0.0.0:0")
++}
++
++func TestBindToInterfaceUnknownToFinder(t *testing.T) {
++	conn, err := listenBound(blindFinder{NewDefaultInterfaceFinder()}, "lo")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	if device := boundDevice(t, conn); device != "lo" {
++		t.Fatalf("bound to %q, want lo", device)
++	}
++}
++
++func TestBindToInterfaceUnknownToKernel(t *testing.T) {
++	conn, err := listenBound(blindFinder{NewDefaultInterfaceFinder()}, "sing-no-such0")
++	if err == nil {
++		conn.Close()
++		t.Fatal("binding to a missing interface succeeded")
++	}
++}
++
++func TestBindToInterfaceKnownToFinder(t *testing.T) {
++	finder := NewDefaultInterfaceFinder()
++	if err := finder.Update(); err != nil {
++		t.Skip("cannot list interfaces:", err)
++	}
++	if _, err := finder.ByName("lo"); err != nil {
++		t.Skip("lo not listed:", err)
++	}
++	conn, err := listenBound(finder, "lo")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	if device := boundDevice(t, conn); device != "lo" {
++		t.Fatalf("bound to %q, want lo", device)
++	}
++}
+-- 
+2.56.1
+
