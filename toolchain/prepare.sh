@@ -2,7 +2,7 @@
 set -euo pipefail
 fork=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 export GOTOOLCHAIN=local
-test "$(go env GOVERSION)" = go1.26.12
+test "$(go env GOVERSION)" = go1.27.5
 scratch=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/sfa.XXXXXXXX")
 cp -R "$(go env GOROOT)" "$scratch/go"
 export GOROOT="$scratch/go"
@@ -12,6 +12,7 @@ if [[ ${STOCK_RUNTIME:-false} != true ]]; then
 fi
 cp "$fork/toolchain/sfa_cpu.go" "$GOROOT/src/runtime/"
 git apply "$fork/toolchain/cpu-log.patch"
+git apply "$fork/toolchain/tls-defaults.patch"
 
 for dir in "$fork"/patches/*/; do
   name=$(basename "$dir")

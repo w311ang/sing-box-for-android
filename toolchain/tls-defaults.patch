@@ -1,0 +1,7 @@
+--- a/cmd/internal/build_shared/flags.go
++++ b/cmd/internal/build_shared/flags.go
+@@ -7,3 +7,3 @@
+ 		"-X github.com/sagernet/sing-box/constant.Version=" + version,
+-		"-X runtime.godebugDefault=multipathtcp=0,tlssha1=1",
++		"-X runtime.godebugDefault=multipathtcp=0,tlssha1=0",
+ 		"-checklinkname=0",

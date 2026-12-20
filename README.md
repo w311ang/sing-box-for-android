@@ -1,13 +1,17 @@
 # SFA 1.14.10 定制版
 
-分支 `icmp-recverr-1.14.10` 对应 [sing-box v1.14.10](https://github.com/SagerNet/sing-box/releases/tag/v1.14.10) 固定的 [Android 提交 dccb1e2](https://github.com/SagerNet/sing-box-for-android/commit/dccb1e2af2421180e27ed0b2762055137e24314a)。使用 Go 1.26.12 和独立签名。本分支为非官方构建。
+分支 `icmp-recverr-1.14.10-go127` 对应 [sing-box v1.14.10](https://github.com/SagerNet/sing-box/releases/tag/v1.14.10) 固定的 [Android 提交 dccb1e2](https://github.com/SagerNet/sing-box-for-android/commit/dccb1e2af2421180e27ed0b2762055137e24314a)。使用 Go 1.27.5 和独立签名。本分支为非官方构建。
+
+## TLS 签名算法
+
+本分支使用 Go 1.27.5 构建 libbox。准备脚本保留 `multipathtcp=0`，将上游构建参数中的 `tlssha1=1` 改为 `tlssha1=0`。普通 Go TLS 客户端因此使用包含 ML-DSA 的签名列表，不再声明两种 SHA-1 握手签名。只支持 SHA-1 握手签名的旧服务可能无法连接。使用自定义 TLS 指纹的连接需单独验证。
 
 ## ARM64 CPU 检测
 
 本分支回移了仍在审查的 [Go CL 852165 第 2 版](https://go-review.googlesource.com/c/go/+/852165/2)（`57fd4cc18be02f65cc5c25391fa66d93d3128318`）。它尚未获得 Go 上游合并批准。[Go #82395](https://github.com/golang/go/issues/82395) 记录了 Android 加载动态库时无法读取辅助向量的情况。
 
-- `toolchain/go-852165.patch` 保留上游增删行，只适配 Go 1.26.12 的 C 文件上下文。构建使用仓库中的固定副本。正常读取路径保持不变。无法打开 `/proc/self/auxv` 时，运行时尝试通过 Bionic 的 `getauxval` 读取系统信息。不会更改进程的转储权限或强制开启 CPU 指令。
-- `toolchain/sfa_cpu.go` 和 `toolchain/cpu-log.patch` 是本分支的诊断改动。ARM64 设备启用 info 级别日志后，启动或重载服务，在日志里搜索 `SFA CPU arm64`。例如 `SFA CPU arm64: AES=true PMULL=true Go=go1.26.12` 表示当前 Go 进程识别了这两项能力。它不能证明某个具体连接使用了哪种加密套件，也不能预测延迟。
+- `toolchain/go-852165.patch` 保留上游增删行，只适配 Go 1.27.5 的 C 文件上下文。构建使用仓库中的固定副本。正常读取路径保持不变。无法打开 `/proc/self/auxv` 时，运行时尝试通过 Bionic 的 `getauxval` 读取系统信息。不会更改进程的转储权限或强制开启 CPU 指令。
+- `toolchain/sfa_cpu.go` 和 `toolchain/cpu-log.patch` 是本分支的诊断改动。ARM64 设备启用 info 级别日志后，启动或重载服务，在日志里搜索 `SFA CPU arm64`。例如 `SFA CPU arm64: AES=true PMULL=true Go=go1.27.5` 表示当前 Go 进程识别了这两项能力。它不能证明某个具体连接使用了哪种加密套件，也不能预测延迟。
 - 如需对照，在全新源码和同版工具链上设置 `STOCK_RUNTIME=true` 再运行下方准备步骤。这样会保留诊断输出和其他定制补丁，跳过 CL 852165。可分别比较同设备、同配置下的启动日志。
 
 分支保留了 `patches/sing-tun` 的 ICMP 错误回传和 `patches/sing` 的接口名绑定兼容改动，以及下面的 DNS 和备份改动。
@@ -85,7 +89,7 @@ Android 16 起应用可以通过上述属性选择不进受限模式（见 Googl
 
 ### 1. 环境
 
-- Go `1.26.12`（`version.properties` 中的 `GO_VERSION`）
+- Go `1.27.5`（`version.properties` 中的 `GO_VERSION`）
 - JDK 17（CI 使用 Temurin 17）
 - Android SDK（compileSdk 37）、NDK r28（`28.0.13004108`），设置 `ANDROID_NDK_HOME`
 
@@ -126,7 +130,7 @@ release 构建需要签名：把 keystore 放到 `app/release.keystore`，并在
 `.github/workflows/build.yml` 移植自 sing-box v1.14.10 的 `build_android_library` / `build_android` 两个 job：
 按 4 个架构并行编译 libbox，用 `merge_aar` 合并，再打包 `other`（Android 7+）和 `other-legacy`（Android 5/6）两种 APK，作为 Artifacts 上传。
 推送到本分支会触发构建。若默认分支也已注册该工作流，可手动运行并勾选 `stock_runtime` 生成对照包。对照包不走发布步骤。
-手动运行时勾选 `publish`，会把 release 签名的 APK 发布到标签 `1.14.10-icmp` 的 GitHub Release（已存在则删除后重建）。
+手动运行时勾选 `publish`，会把 release 签名的 APK 发布到标签 `1.14.10-icmp-go127` 的 GitHub Release（已存在则删除后重建）。
 
 签名通过仓库 secrets 配置：
 

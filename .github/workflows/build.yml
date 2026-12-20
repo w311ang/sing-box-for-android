@@ -5,7 +5,7 @@ name: Build
 
 on:
   push:
-    branches: [icmp-recverr-1.14.10]
+    branches: [icmp-recverr-1.14.10-go127]
   workflow_dispatch:
     inputs:
       stock_runtime:
@@ -19,8 +19,8 @@ on:
 
 env:
   SING_BOX_REF: v1.14.10
-  RELEASE_TAG: 1.14.10-icmp
-  GO_VERSION: 1.26.12
+  RELEASE_TAG: 1.14.10-icmp-go127
+  GO_VERSION: 1.27.5
 
 jobs:
   build_android_library:
@@ -195,7 +195,7 @@ jobs:
           ls dist/*.apk >/dev/null 2>&1 || { echo "::error::没有 release APK，检查签名 secrets"; exit 1; }
           cat > notes.md << EOF
           基于 sing-box v1.14.10 的 SFA：
-          - Go 1.26.12 回移待审 CL 852165，ARM64 服务启动日志显示 Go 检测到的 AES 和 PMULL。
+          - Go 1.27.5 回移待审 CL 852165，ARM64 服务启动日志显示 Go 检测到的 AES 和 PMULL。
           - sing-tun 打补丁（\`patches/sing-tun\`）：非特权 ICMP socket 读取错误队列（IP_RECVERR），
             direct 出站转发客户端 TTL 并回送 Time Exceeded / Unreachable，traceroute / mtr 可用；
           - sing 打补丁（\`patches/sing\`）：\`bind_interface\` 在平台网卡列表里找不到时（如 \`lo\`）
