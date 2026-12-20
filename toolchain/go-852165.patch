@@ -1,0 +1,129 @@
+diff --git a/src/runtime/auxv_android.go b/src/runtime/auxv_android.go
+new file mode 100644
+index 0000000..2e4daf9
+--- /dev/null
++++ b/src/runtime/auxv_android.go
+@@ -0,0 +1,20 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package runtime
++
++import "unsafe"
++
++// readAuxvFromLibc recovers auxv from Bionic when /proc/self/auxv is unavailable.
++func readAuxvFromLibc() bool {
++	if _cgo_getauxv == nil {
++		return false
++	}
++	asmcgocall_no_g(_cgo_getauxv, unsafe.Pointer(&auxvreadbuf[0]))
++	if pairs := sysauxv(auxvreadbuf[:]); pairs != 0 {
++		auxv = auxvreadbuf[: pairs*2 : pairs*2]
++		return true
++	}
++	return false
++}
+diff --git a/src/runtime/auxv_linux.go b/src/runtime/auxv_linux.go
+new file mode 100644
+index 0000000..2cbcdb5
+--- /dev/null
++++ b/src/runtime/auxv_linux.go
+@@ -0,0 +1,11 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build !android
++
++package runtime
++
++func readAuxvFromLibc() bool {
++	return false
++}
+diff --git a/src/runtime/cgo.go b/src/runtime/cgo.go
+index 60f2403..28f7975 100644
+--- a/src/runtime/cgo.go
++++ b/src/runtime/cgo.go
+@@ -22,6 +22,7 @@
+ //go:linkname _cgo_pthread_key_created _cgo_pthread_key_created
+ //go:linkname _cgo_bindm _cgo_bindm
+ //go:linkname _cgo_getstackbound _cgo_getstackbound
++//go:linkname _cgo_getauxv _cgo_getauxv
+ 
+ var (
+ 	_cgo_init                     unsafe.Pointer
+@@ -36,6 +37,7 @@
+ 	_cgo_pthread_key_created      unsafe.Pointer
+ 	_cgo_bindm                    unsafe.Pointer
+ 	_cgo_getstackbound            unsafe.Pointer
++	_cgo_getauxv                  unsafe.Pointer
+ )
+ 
+ // iscgo is set to true by the runtime/cgo package
+diff --git a/src/runtime/cgo/callbacks_android.go b/src/runtime/cgo/callbacks_android.go
+new file mode 100644
+index 0000000..4fa9081
+--- /dev/null
++++ b/src/runtime/cgo/callbacks_android.go
+@@ -0,0 +1,13 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package cgo
++
++import _ "unsafe" // for go:linkname
++
++//go:cgo_import_static x_cgo_getauxv
++//go:linkname x_cgo_getauxv x_cgo_getauxv
++//go:linkname _cgo_getauxv _cgo_getauxv
++var x_cgo_getauxv byte
++var _cgo_getauxv = &x_cgo_getauxv
+diff --git a/src/runtime/cgo/gcc_android.c b/src/runtime/cgo/gcc_android.c
+index 1373feb..df8d904 100644
+--- a/src/runtime/cgo/gcc_android.c
++++ b/src/runtime/cgo/gcc_android.c
+@@ -6,8 +6,28 @@
+ #include <android/log.h>
+ #include <pthread.h>
+ #include <dlfcn.h>
++#include <elf.h>
+ #include "libcgo.h"
+ 
++void
++x_cgo_getauxv(uintptr *auxv)
++{
++	const uintptr tags[] = {AT_PAGESZ, AT_HWCAP, AT_HWCAP2, AT_SECURE};
++	unsigned long (*getauxval_fn)(unsigned long) = dlsym(RTLD_DEFAULT, "getauxval");
++	size_t i;
++
++	if (getauxval_fn == NULL || getauxval_fn(AT_PAGESZ) == 0) {
++		return;
++	}
++
++	for (i = 0; i < sizeof(tags) / sizeof(tags[0]); i++) {
++		auxv[2*i] = tags[i];
++		auxv[2*i+1] = getauxval_fn(tags[i]);
++	}
++	auxv[2*i] = AT_NULL;
++	auxv[2*i+1] = 0;
++}
++
+ void
+ fatalf(const char* format, ...)
+ {
+diff --git a/src/runtime/os_linux.go b/src/runtime/os_linux.go
+index 0474e6c..092fb00 100644
+--- a/src/runtime/os_linux.go
++++ b/src/runtime/os_linux.go
+@@ -257,6 +257,9 @@
+ 	// Fall back to /proc/self/auxv.
+ 	fd := open(&procAuxv[0], 0 /* O_RDONLY */, 0)
+ 	if fd < 0 {
++		if readAuxvFromLibc() {
++			return
++		}
+ 		// On Android, /proc/self/auxv might be unreadable (issue 9229), so we fallback to
+ 		// try using mincore to detect the physical page size.
+ 		// mincore should return EINVAL when address is not a multiple of system page size.

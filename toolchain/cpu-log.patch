@@ -1,0 +1,11 @@
+diff --git a/daemon/started_service.go b/daemon/started_service.go
+--- a/daemon/started_service.go
++++ b/daemon/started_service.go
+@@ -287,3 +287,7 @@
++	if runtime.GOOS == "android" && runtime.GOARCH == "arm64" {
++		aes, pmull := runtime.SFAARM64Features()
++		instance.logFactory.Logger().Info("SFA CPU arm64: AES=", aes, " PMULL=", pmull, " Go=", runtime.Version())
++	}
+ 	instance.urlTestHistoryStorage.AddUpdateHook(s.urlTestSubscriber)
+ 	if instance.clashMode != nil {
+ 		instance.clashMode.AddUpdateHook(s.clashModeSubscriber)

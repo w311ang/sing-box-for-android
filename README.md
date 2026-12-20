@@ -1,9 +1,16 @@
-# SFA（去掉 NO_RETRY 的 fork）
+# SFA 1.14.10 定制版
 
-> 本分支 `no-retry-1.14.4` 基于上游 [SagerNet/sing-box-for-android](https://github.com/SagerNet/sing-box-for-android) 的提交
-> [`f87c2eb`](https://github.com/SagerNet/sing-box-for-android/commit/f87c2ebdb7e34754be751bb5e58926db2fed8f8c)（Bump version 1.14.4），
-> 也就是 sing-box 正式版 [v1.14.4](https://github.com/SagerNet/sing-box/tree/v1.14.4/clients) 中 `clients/android` 子模块固定的版本。
-> 这是非官方修改版，与 SagerNet 无关。
+分支 `icmp-recverr-1.14.10` 对应 [sing-box v1.14.10](https://github.com/SagerNet/sing-box/releases/tag/v1.14.10) 固定的 [Android 提交 dccb1e2](https://github.com/SagerNet/sing-box-for-android/commit/dccb1e2af2421180e27ed0b2762055137e24314a)。使用 Go 1.26.12 和独立签名。本分支为非官方构建。
+
+## ARM64 CPU 检测
+
+本分支回移了仍在审查的 [Go CL 852165 第 2 版](https://go-review.googlesource.com/c/go/+/852165/2)（`57fd4cc18be02f65cc5c25391fa66d93d3128318`）。它尚未获得 Go 上游合并批准。[Go #82395](https://github.com/golang/go/issues/82395) 记录了 Android 加载动态库时无法读取辅助向量的情况。
+
+- `toolchain/go-852165.patch` 保留上游增删行，只适配 Go 1.26.12 的 C 文件上下文。构建使用仓库中的固定副本。正常读取路径保持不变。无法打开 `/proc/self/auxv` 时，运行时尝试通过 Bionic 的 `getauxval` 读取系统信息。不会更改进程的转储权限或强制开启 CPU 指令。
+- `toolchain/sfa_cpu.go` 和 `toolchain/cpu-log.patch` 是本分支的诊断改动。ARM64 设备启用 info 级别日志后，启动或重载服务，在日志里搜索 `SFA CPU arm64`。例如 `SFA CPU arm64: AES=true PMULL=true Go=go1.26.12` 表示当前 Go 进程识别了这两项能力。它不能证明某个具体连接使用了哪种加密套件，也不能预测延迟。
+- 如需对照，在全新源码和同版工具链上设置 `STOCK_RUNTIME=true` 再运行下方准备步骤。这样会保留诊断输出和其他定制补丁，跳过 CL 852165。可分别比较同设备、同配置下的启动日志。
+
+分支保留了 `patches/sing-tun` 的 ICMP 错误回传和 `patches/sing` 的接口名绑定兼容改动，以及下面的 DNS 和备份改动。
 
 ## 为什么 fork
 
@@ -56,19 +63,23 @@ Android 16 起应用可以通过上述属性选择不进受限模式（见 Googl
 
 ## 编译
 
-以下流程整理自 sing-box v1.14.4 的 `Makefile` 和 `.github/workflows/build.yml`（`build_android_library` / `build_android` 两个 job）。SFA 仓库本身不包含 CI，也不包含 libbox。
+以下流程整理自 sing-box v1.14.10 的 `Makefile` 和 `.github/workflows/build.yml`（`build_android_library` / `build_android` 两个 job）。工作流在临时目录复制 Go 并应用补丁。
 
 ### 1. 环境
 
-- Go `1.26.10`（`version.properties` 中的 `GO_VERSION`）
+- Go `1.26.12`（`version.properties` 中的 `GO_VERSION`）
 - JDK 17（CI 使用 Temurin 17）
 - Android SDK（compileSdk 37）、NDK r28（`28.0.13004108`），设置 `ANDROID_NDK_HOME`
 
 ### 2. 编译 libbox.aar（在 sing-box 主仓库中）
 
 ```sh
-git clone -b v1.14.4 https://github.com/SagerNet/sing-box
+# 在定制 SFA 仓库根目录用 Bash 运行，使用独立的临时源码目录
+fork_root=$PWD
+cd "$(mktemp -d)"
+git clone -b v1.14.10 https://github.com/SagerNet/sing-box
 cd sing-box
+source "$fork_root/toolchain/prepare.sh"
 make lib_install                       # 安装 sagernet/gomobile、gobind v0.1.13
 export PATH="$PATH:$(go env GOPATH)/bin"
 make lib_android                       # 即 go run ./cmd/internal/build_libbox -target android
@@ -90,14 +101,14 @@ release 构建需要签名：把 keystore 放到 `app/release.keystore`，并在
 `KEYSTORE_PASS`、`ALIAS_NAME`、`ALIAS_PASS`（或把整个 properties 文件 base64 后放进环境变量 `LOCAL_PROPERTIES`，CI 就是这么做的）。
 不想配置签名可以用 `./gradlew :app:assembleOtherDebug`，生成调试签名的 APK。
 
-上游 CI 还会运行 `go run ./cmd/internal/update_android_version --ci` 根据 git 标签改写 `version.properties`；本分支已经是 `1.14.4`（versionCode 746），无需执行。
+上游 CI 还会运行 `go run ./cmd/internal/update_android_version --ci` 根据 git 标签改写 `version.properties`；本分支已经是 `1.14.10`（versionCode 759），无需执行。
 
 ### GitHub Actions
 
-`.github/workflows/build.yml` 移植自 sing-box v1.14.4 的 `build_android_library` / `build_android` 两个 job：
+`.github/workflows/build.yml` 移植自 sing-box v1.14.10 的 `build_android_library` / `build_android` 两个 job：
 按 4 个架构并行编译 libbox，用 `merge_aar` 合并，再打包 `other`（Android 7+）和 `other-legacy`（Android 5/6）两种 APK，作为 Artifacts 上传。
-推送到本分支或手动运行（Actions → Build → Run workflow）都会触发。
-手动运行时勾选 `publish`，会把 release 签名的 APK 发布到标签 `1.14.4-no-retry` 的 GitHub Release（已存在则删除后重建）。
+推送到本分支会触发构建。若默认分支也已注册该工作流，可手动运行并勾选 `stock_runtime` 生成对照包。对照包不走发布步骤。
+手动运行时勾选 `publish`，会把 release 签名的 APK 发布到标签 `1.14.10-icmp` 的 GitHub Release（已存在则删除后重建）。
 
 签名通过仓库 secrets 配置：
 
