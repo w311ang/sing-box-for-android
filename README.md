@@ -14,6 +14,8 @@
 
 ## 为什么 fork
 
+### 让内网域名优先由内网 DNS 解析
+
 SFA 的 `local` DNS 服务器（`LocalResolver`）通过 Android 的 `DnsResolver.rawQuery` / `query` 把查询交给系统解析器，并且一直带着 `DnsResolver.FLAG_NO_RETRY`。
 
 在 AOSP 的 DnsResolver 里（`res_send.cpp`），带 `ANDROID_RESOLV_NO_RETRY` 且可用上游多于 1 个时，**不是按顺序问第一个服务器，而是按查询 ID 取模随机选一个**，并且只发一次。
@@ -30,6 +32,22 @@ HyperOS / MIUI 会在 `system_server` 里（`miui-connectivity-service.jar` 的 
 | 带 NO_RETRY | 9 | 11 |
 
 去掉 `FLAG_NO_RETRY` 后，系统解析器恢复默认行为：按列表顺序询问，只有前面的服务器失败或超时才轮到后面的 114。
+
+### 避免系统备份中断 VPN
+
+在 Android 16 上，Google 自动备份可能让 SFA 进入受限备份模式，备份结束时系统会终止应用进程，正在使用的 VPN 也随之断开。本分支让备份在正常应用进程中执行，保留原有备份内容，避免因备份中断连接。
+
+### 让 traceroute 和 mtr 能看到中间跳
+
+Android 上普通应用通常只能使用非特权 ICMP 套接字。即使 ping 得通，使用 ICMP 的 traceroute 和 mtr 也可能收不到中间路由器返回的超时消息。本分支在直连转发时保留客户端设置的 TTL，并从内核错误队列取回超时和目标不可达消息，转交给客户端。
+
+### 让 WireGuard 能绑定本机回环接口
+
+有时只想让手机上的其他应用连接 WireGuard 端点，但 Android 提供的网络接口列表可能不包含回环接口 `lo`。此时设置 `bind_interface` 为 `lo` 会导致端点启动失败。本分支在列表中找不到接口时，改用 `SO_BINDTODEVICE` 让内核按名称绑定，既能保留仅限本机访问的设置，也能在接口确实不存在时报告错误。
+
+### 让 Go 正确识别 ARM64 硬件加速能力
+
+部分 Android 应用进程无法读取 `/proc/self/auxv`。即使手机支持 AES 和 PMULL，Go 加载 `libbox.so` 时也可能漏掉这两项能力，导致 AES-GCM 使用软件实现。本分支回移了仍在审查的 Go 补丁，读取失败时通过系统接口 `getauxval` 获取 CPU 能力，并在启动日志中显示 Go 的实际检测结果。
 
 ## 改动
 
