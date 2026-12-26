@@ -2,6 +2,23 @@
 
 分支 `icmp-recverr-1.14.10-go127` 对应 [sing-box v1.14.10](https://github.com/SagerNet/sing-box/releases/tag/v1.14.10) 固定的 [Android 提交 dccb1e2](https://github.com/SagerNet/sing-box-for-android/commit/dccb1e2af2421180e27ed0b2762055137e24314a)。使用 Go 1.27.5 和独立签名。本分支为非官方构建。
 
+## Direct 出站目标地址过滤
+
+`patches/sing-box` 保留连接跟踪中的 UDP 批量收发能力，并为直连出站添加可选的 `reject`。例如：
+
+```json
+{
+  "type": "direct",
+  "tag": "direct",
+  "reject": {
+    "ip_is_private": true,
+    "ip_cidr": ["100.64.0.0/10"]
+  }
+}
+```
+
+仅对配置此项的出站生效。拨号前检查候选 IP，复用已有 DNS 结果。任一条件命中就拒绝该地址，仍可尝试其他候选地址。UDP 批量发送时，连续相同 IP 在同一批内复用检查结果。此示例也会阻止正常内网访问，不会自动识别本机持有的公网地址。
+
 ## TLS 签名算法
 
 本分支使用 Go 1.27.5 构建 libbox。准备脚本保留 `multipathtcp=0`，将上游构建参数中的 `tlssha1=1` 改为 `tlssha1=0`。普通 Go TLS 客户端因此使用包含 ML-DSA 的签名列表，不再声明两种 SHA-1 握手签名。只支持 SHA-1 握手签名的旧服务可能无法连接。使用自定义 TLS 指纹的连接需单独验证。

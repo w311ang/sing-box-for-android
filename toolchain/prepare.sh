@@ -16,6 +16,12 @@ git apply "$fork/toolchain/tls-defaults.patch"
 
 for dir in "$fork"/patches/*/; do
   name=$(basename "$dir")
+  if [[ $name == sing-box ]]; then
+    for patch in "$dir"*.patch; do
+      git apply --verbose "$patch"
+    done
+    continue
+  fi
   module="github.com/sagernet/$name"
   go mod download "$module"
   src=$(go list -m -f '{{.Dir}}' "$module")

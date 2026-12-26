@@ -1,0 +1,40 @@
+diff --git a/route/conn.go b/route/conn.go
+index 66bdcf0..fe0fd3c 100644
+--- a/route/conn.go
++++ b/route/conn.go
+@@ -96,9 +96,9 @@ func (m *ConnectionManager) TrackPacketConn(conn net.PacketConn) net.PacketConn
+ 	element := m.connections.PushBack(conn)
+ 	m.access.Unlock()
+ 	return &trackedPacketConn{
+-		PacketConn: conn,
+-		manager:    m,
+-		element:    element,
++		NetPacketConn: bufio.NewPacketConn(conn),
++		manager:       m,
++		element:       element,
+ 	}
+ }
+ 
+@@ -471,7 +471,7 @@ func (c *trackedConn) WriterReplaceable() bool {
+ }
+ 
+ type trackedPacketConn struct {
+-	net.PacketConn
++	N.NetPacketConn
+ 	manager *ConnectionManager
+ 	element *list.Element[io.Closer]
+ }
+@@ -480,11 +480,11 @@ func (c *trackedPacketConn) Close() error {
+ 	c.manager.access.Lock()
+ 	c.manager.connections.Remove(c.element)
+ 	c.manager.access.Unlock()
+-	return c.PacketConn.Close()
++	return c.NetPacketConn.Close()
+ }
+ 
+ func (c *trackedPacketConn) Upstream() any {
+-	return bufio.NewPacketConn(c.PacketConn)
++	return c.NetPacketConn
+ }
+ 
+ func (c *trackedPacketConn) ReaderReplaceable() bool {

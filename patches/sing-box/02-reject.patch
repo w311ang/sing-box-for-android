@@ -1,0 +1,780 @@
+diff --git a/common/dialer/default.go b/common/dialer/default.go
+index e9c2330..9a4ff85 100644
+--- a/common/dialer/default.go
++++ b/common/dialer/default.go
+@@ -33,6 +33,7 @@ var (
+ )
+ 
+ type DefaultDialer struct {
++	reject                 *DestinationReject
+ 	dialer4                tfo.Dialer
+ 	dialer6                tfo.Dialer
+ 	udpDialer4             net.Dialer
+@@ -291,6 +292,9 @@ func (d *DefaultDialer) DialContext(ctx context.Context, network string, address
+ 		return nil, E.New("domain not resolved")
+ 	}
+ 	if d.networkStrategy == nil || !d.canUseNetworkStrategy.Load() {
++		if err := d.reject.Check(address.Addr); err != nil {
++			return nil, err
++		}
+ 		if d.netns == "" && address.Addr.Zone() == "" && isLinkScoped(address.Addr) {
+ 			if d.bindInterface != "" {
+ 				address.Addr = address.Addr.WithZone(d.bindInterface)
+@@ -380,6 +384,9 @@ func (d *DefaultDialer) DialParallelNetwork(ctx context.Context, network string,
+ }
+ 
+ func (d *DefaultDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
++	if err := d.reject.Check(destination.Addr); err != nil {
++		return nil, err
++	}
+ 	if d.networkStrategy == nil || !d.canUseNetworkStrategy.Load() {
+ 		packetConn, err := listener.ListenNetworkNamespace[net.PacketConn](ctx, d.netns, func() (net.PacketConn, error) {
+ 			listenConfig := d.udpListener
+@@ -444,6 +451,9 @@ func (d *DefaultDialer) listenSerialInterfacePacket(ctx context.Context, destina
+ 	if strategy == nil {
+ 		return d.ListenPacket(ctx, destination)
+ 	}
++	if err := d.reject.Check(destination.Addr); err != nil {
++		return nil, err
++	}
+ 	network := N.NetworkUDP
+ 	if destination.IsIPv4() && !destination.Addr.IsUnspecified() {
+ 		network += "4"
+diff --git a/common/dialer/default_parallel_interface.go b/common/dialer/default_parallel_interface.go
+index db3b267..a60767e 100644
+--- a/common/dialer/default_parallel_interface.go
++++ b/common/dialer/default_parallel_interface.go
+@@ -210,6 +210,9 @@ type interfaceDialer struct {
+ }
+ 
+ func (d *interfaceDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	if err := d.parent.reject.Check(destination.Addr); err != nil {
++		return nil, err
++	}
+ 	if destination.Addr.Zone() == "" && isLinkScoped(destination.Addr) {
+ 		destination.Addr = destination.Addr.WithZone(strconv.Itoa(d.interfaceIndex))
+ 	}
+diff --git a/common/dialer/dialer.go b/common/dialer/dialer.go
+index 9afa106..e85dadb 100644
+--- a/common/dialer/dialer.go
++++ b/common/dialer/dialer.go
+@@ -17,6 +17,7 @@ import (
+ )
+ 
+ type Options struct {
++	Reject                  *DestinationReject
+ 	Context                 context.Context
+ 	Options                 option.DialerOptions
+ 	RemoteIsDomain          bool
+@@ -57,10 +58,12 @@ func NewWithOptions(options Options) (N.Dialer, error) {
+ 		}
+ 		dialer = NewDefaultOutboundDetour(outboundManager)
+ 	} else {
+-		dialer, err = NewDefault(options.Context, dialOptions)
++		base, err := NewDefault(options.Context, dialOptions)
+ 		if err != nil {
+ 			return nil, err
+ 		}
++		base.reject = options.Reject
++		dialer = base
+ 	}
+ 	if options.RemoteIsDomain && (!hasDetour || options.ResolverOnDetour || dialOptions.DomainResolver != nil && dialOptions.DomainResolver.Server != "") {
+ 		var (
+diff --git a/common/dialer/reject.go b/common/dialer/reject.go
+new file mode 100644
+index 0000000..61922be
+--- /dev/null
++++ b/common/dialer/reject.go
+@@ -0,0 +1,57 @@
++package dialer
++
++import (
++	"errors"
++	"fmt"
++	"net/netip"
++
++	"github.com/sagernet/sing-box/option"
++	N "github.com/sagernet/sing/common/network"
++
++	"go4.org/netipx"
++)
++
++var ErrDestinationRejected = errors.New("direct: rejected destination")
++
++type DestinationReject struct {
++	private bool
++	ips     *netipx.IPSet
++}
++
++func NewDestinationReject(o *option.DirectRejectOptions) (*DestinationReject, error) {
++	if o == nil || (!o.IPIsPrivate && len(o.IPCIDR) == 0) {
++		return nil, nil
++	}
++	var b netipx.IPSetBuilder
++	for i, s := range o.IPCIDR {
++		if a, err := netip.ParseAddr(s); err == nil && a.Zone() == "" {
++			b.Add(a.Unmap())
++			continue
++		}
++		p, err := netip.ParsePrefix(s)
++		if err != nil {
++			return nil, fmt.Errorf("reject.ip_cidr[%d]: %w", i, err)
++		}
++		if p.Addr().Is4In6() && p.Bits() >= 96 {
++			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
++		}
++		b.AddPrefix(p)
++	}
++	ips, err := b.IPSet()
++	if err != nil {
++		return nil, err
++	}
++	return &DestinationReject{o.IPIsPrivate, ips}, nil
++}
++
++func (r *DestinationReject) Blocked(ip netip.Addr) bool {
++	ip = ip.WithZone("").Unmap()
++	return !ip.IsValid() || (r.private && !N.IsPublicAddr(ip)) || r.ips.Contains(ip)
++}
++
++func (r *DestinationReject) Check(ip netip.Addr) error {
++	if r != nil && r.Blocked(ip) {
++		return fmt.Errorf("%w %s", ErrDestinationRejected, ip)
++	}
++	return nil
++}
+diff --git a/common/dialer/reject_test.go b/common/dialer/reject_test.go
+new file mode 100644
+index 0000000..deede0e
+--- /dev/null
++++ b/common/dialer/reject_test.go
+@@ -0,0 +1,208 @@
++package dialer
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++	"slices"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/common/iponly"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/buf"
++	"github.com/sagernet/sing/common/bufio"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/service"
++)
++
++func TestDestinationReject(t *testing.T) {
++	for _, o := range []*option.DirectRejectOptions{nil, {}} {
++		if p, err := NewDestinationReject(o); p != nil || err != nil {
++			t.Fatal(p, err)
++		}
++	}
++	if _, err := NewDestinationReject(&option.DirectRejectOptions{IPCIDR: []string{"invalid"}}); err == nil {
++		t.Fatal("invalid CIDR accepted")
++	}
++	p, err := NewDestinationReject(&option.DirectRejectOptions{IPIsPrivate: true, IPCIDR: []string{"100.64.0.0/10", "2001:db8::/32", "::ffff:192.0.2.0/120", "203.0.113.7"}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, s := range []string{"127.0.0.1", "::1", "10.2.3.4", "::ffff:127.0.0.1", "fc00::1", "fe80::1%eth0", "224.0.0.1", "0.0.0.0", "::", "100.127.255.255", "2001:db8::2", "192.0.2.4", "203.0.113.7"} {
++		if !p.Blocked(netip.MustParseAddr(s)) {
++			t.Error(s)
++		}
++	}
++	for _, s := range []string{"8.8.8.8", "2606:4700:4700::1111", "100.128.0.1"} {
++		if p.Blocked(netip.MustParseAddr(s)) {
++			t.Error(s)
++		}
++	}
++}
++
++type rejectTestDNS struct {
++	adapter.DNSRouter
++	answers []netip.Addr
++	calls   int
++}
++
++func (r *rejectTestDNS) Lookup(context.Context, string, adapter.DNSQueryOptions) ([]netip.Addr, error) {
++	r.calls++
++	return r.answers, nil
++}
++
++func TestRejectAfterLookup(t *testing.T) {
++	p, err := NewDestinationReject(&option.DirectRejectOptions{IPIsPrivate: true})
++	if err != nil {
++		t.Fatal(err)
++	}
++	local := netip.MustParseAddr("127.0.0.1")
++	public := netip.MustParseAddr("8.8.8.8")
++	r := &rejectTestDNS{answers: []netip.Addr{local, public, local}}
++	ctx := service.ContextWith[adapter.DNSRouter](context.Background(), r)
++	guard := &DefaultDialer{reject: p}
++	d := NewResolveDialer(ctx, guard, true, "", adapter.DNSQueryOptions{}, 0)
++	dst := M.Socksaddr{Fqdn: "test.invalid", Port: 80}
++	c, chosen, err := guard.ListenSerialNetworkPacket(ctx, dst, r.answers, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	c.Close()
++	if chosen != public || r.answers[0] != local {
++		t.Fatal(chosen, r.answers)
++	}
++	r.answers = []netip.Addr{local}
++	if _, err = d.DialContext(ctx, "tcp", dst); !errors.Is(err, ErrDestinationRejected) || r.calls != 1 {
++		t.Fatal(err, r.calls)
++	}
++	bound := &interfaceDialer{parent: guard}
++	if _, err = bound.DialContext(ctx, "tcp", M.SocksaddrFrom(local, 80)); !errors.Is(err, ErrDestinationRejected) {
++		t.Fatal(err)
++	}
++	if _, err = d.ListenPacket(ctx, dst); err == nil {
++		t.Fatal("UDP allowed")
++	}
++	if _, _, err = guard.ListenSerialNetworkPacket(ctx, dst, r.answers, nil); err == nil {
++		t.Fatal("serial UDP allowed")
++	}
++	if _, err = guard.DialContext(ctx, "udp", M.SocksaddrFrom(local, 53)); err == nil {
++		t.Fatal("connected UDP allowed")
++	}
++	if _, err = guard.DialContext(ctx, "tcp", M.SocksaddrFrom(local, 80)); err == nil {
++		t.Fatal("TCP allowed")
++	}
++}
++
++func guardedTestConn(c net.PacketConn, p *DestinationReject) *iponly.PacketConn {
++	conn := iponly.NewPacketConn(nil, c)
++	conn.CheckDestination = p.Check
++	return conn
++}
++
++func TestRejectPacketWrite(t *testing.T) {
++	p, err := NewDestinationReject(&option.DirectRejectOptions{IPCIDR: []string{"127.0.0.0/8"}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	listener, err := net.ListenPacket("udp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	c := guardedTestConn(listener, p)
++	if n, err := c.WriteTo([]byte("test"), listener.LocalAddr()); n != 0 || err == nil {
++		t.Fatal(n, err)
++	}
++}
++
++func TestRejectPacketBatch(t *testing.T) {
++	c, err := net.ListenPacket("udp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.Close()
++	p, err := NewDestinationReject(&option.DirectRejectOptions{IPCIDR: []string{"127.0.0.2/32"}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	raw := bufio.NewPacketConn(c)
++	guarded := guardedTestConn(c, p)
++	_, beforeRead := bufio.CreatePacketBatchReadWaiter(raw)
++	_, afterRead := bufio.CreatePacketBatchReadWaiter(guarded)
++	_, beforeWrite := bufio.CreatePacketBatchWriter(raw)
++	writer, afterWrite := bufio.CreatePacketBatchWriter(guarded)
++	t.Logf("batch read %v -> %v, write %v -> %v", beforeRead, afterRead, beforeWrite, afterWrite)
++	if beforeRead != afterRead || beforeWrite != afterWrite {
++		t.Fatal("batch capability changed")
++	}
++	dst := M.SocksaddrFromNet(c.LocalAddr()).Unwrap()
++	blocked := M.SocksaddrFrom(netip.MustParseAddr("127.0.0.2"), dst.Port)
++	if err := guarded.WritePacket(buf.As([]byte("blocked")), blocked); err == nil {
++		t.Fatal("WritePacket allowed blocked IP")
++	}
++	if !afterWrite {
++		t.Skip("no native packet batch support")
++	}
++	if err := writer.WritePacketBatch([]*buf.Buffer{buf.As([]byte("invalid"))}, nil); err == nil {
++		t.Fatal("invalid lengths accepted")
++	}
++	if err := writer.WritePacketBatch([]*buf.Buffer{buf.As([]byte("drop"))}, []M.Socksaddr{blocked}); err != nil {
++		t.Fatal(err)
++	}
++	if err := writer.WritePacketBatch([]*buf.Buffer{buf.As([]byte("one")), buf.As([]byte("drop")), buf.As([]byte("two"))}, []M.Socksaddr{dst, blocked, dst}); err != nil {
++		t.Fatal(err)
++	}
++	if err := c.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
++		t.Fatal(err)
++	}
++	for _, want := range []string{"one", "two"} {
++		var b [32]byte
++		n, _, err := c.ReadFrom(b[:])
++		if err != nil || string(b[:n]) != want {
++			t.Fatalf("want %s, got %q: %v", want, b[:n], err)
++		}
++	}
++}
++
++type recordingBatch struct {
++	N.NetPacketConn
++	calls     int
++	addresses []M.Socksaddr
++}
++
++func (r *recordingBatch) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
++	defer buf.ReleaseMulti(buffers)
++	r.calls++
++	r.addresses = append(r.addresses, destinations...)
++	return nil
++}
++
++func TestRejectMixedBatch(t *testing.T) {
++	p, err := NewDestinationReject(&option.DirectRejectOptions{IPIsPrivate: true})
++	if err != nil {
++		t.Fatal(err)
++	}
++	recorder := new(recordingBatch)
++	w, ok := guardedTestConn(recorder, p).CreatePacketBatchWriter()
++	if !ok {
++		t.Fatal("missing batch writer")
++	}
++	local := M.SocksaddrFrom(netip.IPv6Loopback(), 53)
++	remote := M.SocksaddrFrom(netip.MustParseAddr("8.8.8.8"), 53)
++	for _, targets := range [][]M.Socksaddr{{local, local}, {local, remote, local, remote}} {
++		buffers := make([]*buf.Buffer, len(targets))
++		for i := range targets {
++			buffers[i] = buf.New()
++		}
++		if err := w.WritePacketBatch(buffers, targets); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if recorder.calls != 1 || !slices.Equal(recorder.addresses, []M.Socksaddr{remote, remote}) {
++		t.Fatal(recorder)
++	}
++}
+diff --git a/common/iponly/conn.go b/common/iponly/conn.go
+index 86e9e99..86b5f78 100644
+--- a/common/iponly/conn.go
++++ b/common/iponly/conn.go
+@@ -2,6 +2,7 @@ package iponly
+ 
+ import (
+ 	"net"
++	"net/netip"
+ 	"os"
+ 
+ 	"github.com/sagernet/sing/common/buf"
+@@ -13,7 +14,8 @@ import (
+ 
+ type PacketConn struct {
+ 	N.NetPacketConn
+-	logger logger.Logger
++	logger           logger.Logger
++	CheckDestination func(netip.Addr) error
+ }
+ 
+ func NewPacketConn(logger logger.Logger, conn net.PacketConn) *PacketConn {
+@@ -29,6 +31,11 @@ func (c *PacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+ 		c.logger.Debug("dropped packet to non-IP destination ", destination)
+ 		return len(p), nil
+ 	}
++	if c.CheckDestination != nil {
++		if err := c.CheckDestination(destination.Addr); err != nil {
++			return 0, err
++		}
++	}
+ 	return c.NetPacketConn.WriteTo(p, addr)
+ }
+ 
+@@ -38,6 +45,12 @@ func (c *PacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) er
+ 		c.logger.Debug("dropped packet to non-IP destination ", destination)
+ 		return nil
+ 	}
++	if c.CheckDestination != nil {
++		if err := c.CheckDestination(destination.Addr); err != nil {
++			buffer.Release()
++			return err
++		}
++	}
+ 	return c.NetPacketConn.WritePacket(buffer, destination)
+ }
+ 
+@@ -50,6 +63,9 @@ func (c *PacketConn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
+ }
+ 
+ func (c *PacketConn) CreateConnectedPacketBatchWriter() (N.ConnectedPacketBatchWriter, bool) {
++	if c.CheckDestination != nil {
++		return nil, false
++	}
+ 	return bufio.CreateConnectedPacketBatchWriter(c.NetPacketConn)
+ }
+ 
+@@ -71,6 +87,9 @@ func (w *packetBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations
+ 		buf.ReleaseMulti(buffers)
+ 		return os.ErrInvalid
+ 	}
++	// The policy only depends on the IP. Reuse its verdict within this batch.
++	var lastIP netip.Addr
++	var rejected bool
+ 	writeIndex := 0
+ 	for index, destination := range destinations {
+ 		if !destination.IsIP() {
+@@ -78,6 +97,16 @@ func (w *packetBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations
+ 			w.logger.Debug("dropped packet to non-IP destination ", destination)
+ 			continue
+ 		}
++		if w.CheckDestination != nil {
++			if destination.Addr != lastIP {
++				lastIP = destination.Addr
++				rejected = w.CheckDestination(lastIP) != nil
++			}
++			if rejected {
++				buffers[index].Release()
++				continue
++			}
++		}
+ 		buffers[writeIndex] = buffers[index]
+ 		destinations[writeIndex] = destination
+ 		writeIndex++
+diff --git a/common/iponly/conn_test.go b/common/iponly/conn_test.go
+new file mode 100644
+index 0000000..b2628be
+--- /dev/null
++++ b/common/iponly/conn_test.go
+@@ -0,0 +1,52 @@
++package iponly
++
++import (
++	"net/netip"
++	"os"
++	"slices"
++	"testing"
++
++	"github.com/sagernet/sing/common/buf"
++	M "github.com/sagernet/sing/common/metadata"
++)
++
++type batchRecorder struct{ ports []uint16 }
++
++func (r *batchRecorder) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
++	defer buf.ReleaseMulti(buffers)
++	for _, dst := range destinations {
++		r.ports = append(r.ports, dst.Port)
++	}
++	return nil
++}
++
++func TestBatchDestinationChecks(t *testing.T) {
++	a := netip.MustParseAddr("192.0.2.1")
++	b := netip.IPv6Loopback()
++	var checks []netip.Addr
++	recorder := new(batchRecorder)
++	w := packetBatchWriter{PacketConn: &PacketConn{CheckDestination: func(ip netip.Addr) error {
++		checks = append(checks, ip)
++		if ip == b {
++			return os.ErrPermission
++		}
++		return nil
++	}}, writer: recorder}
++	for range 2 {
++		var buffers []*buf.Buffer
++		var destinations []M.Socksaddr
++		for i, ip := range []netip.Addr{a, a, b, b, a} {
++			buffers = append(buffers, buf.New())
++			destinations = append(destinations, M.SocksaddrFrom(ip, uint16(100+i)))
++		}
++		if err := w.WritePacketBatch(buffers, destinations); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if !slices.Equal(checks, []netip.Addr{a, b, a, a, b, a}) {
++		t.Fatalf("checked %v", checks)
++	}
++	if !slices.Equal(recorder.ports, []uint16{100, 101, 104, 100, 101, 104}) {
++		t.Fatalf("forwarded %v", recorder.ports)
++	}
++}
+diff --git a/docs/configuration/outbound/direct.md b/docs/configuration/outbound/direct.md
+index 3e28db8..896c2c9 100644
+--- a/docs/configuration/outbound/direct.md
++++ b/docs/configuration/outbound/direct.md
+@@ -25,6 +25,21 @@ icon: material/alert-decagram
+ 
+ ### Fields
+ 
++#### reject
++
++Optional. Reject direct destinations matching either condition. `ip_is_private` uses the route rule definition, including loopback and link-local addresses. `ip_cidr` accepts IP addresses and prefixes. Only allowed DNS answers are used for dialing. If none remain, the request fails. This does not check ownership of public interface addresses.
++
++```json
++{
++  "type": "direct",
++  "tag": "direct",
++  "reject": {
++    "ip_is_private": true,
++    "ip_cidr": ["100.64.0.0/10"]
++  }
++}
++```
++
+ #### override_address
+ 
+ !!! failure "Deprecated in sing-box 1.11.0"
+diff --git a/docs/configuration/outbound/direct.zh.md b/docs/configuration/outbound/direct.zh.md
+index 824a352..243d0a6 100644
+--- a/docs/configuration/outbound/direct.zh.md
++++ b/docs/configuration/outbound/direct.zh.md
+@@ -25,6 +25,21 @@ icon: material/alert-decagram
+ 
+ ### 字段
+ 
++#### reject
++
++可选。目标地址满足任一条件时禁止直连。`ip_is_private` 与路由规则同名字段含义一致，包含回环和链路本地地址。`ip_cidr` 接受 IP 地址和网段。仅使用允许的 DNS 结果拨号，全部被拒绝时请求失败。不会检查公网地址是否属于本机。
++
++```json
++{
++  "type": "direct",
++  "tag": "direct",
++  "reject": {
++    "ip_is_private": true,
++    "ip_cidr": ["100.64.0.0/10"]
++  }
++}
++```
++
+ #### override_address
+ 
+ !!! failure "已在 sing-box 1.11.0 废弃"
+diff --git a/option/direct.go b/option/direct.go
+index a11c45e..c87e896 100644
+--- a/option/direct.go
++++ b/option/direct.go
+@@ -5,6 +5,7 @@ import (
+ 
+ 	E "github.com/sagernet/sing/common/exceptions"
+ 	"github.com/sagernet/sing/common/json"
++	"github.com/sagernet/sing/common/json/badoption"
+ )
+ 
+ type DirectInboundOptions struct {
+@@ -14,7 +15,13 @@ type DirectInboundOptions struct {
+ 	OverridePort    uint16      `json:"override_port,omitempty"`
+ }
+ 
++type DirectRejectOptions struct {
++	IPIsPrivate bool                       `json:"ip_is_private,omitempty"`
++	IPCIDR      badoption.Listable[string] `json:"ip_cidr,omitempty"`
++}
++
+ type _DirectOutboundOptions struct {
++	Reject *DirectRejectOptions `json:"reject,omitempty"`
+ 	DialerOptions
+ 	// Deprecated: Use Route Action instead
+ 	OverrideAddress string `json:"override_address,omitempty" schema:"omit"`
+diff --git a/protocol/direct/outbound.go b/protocol/direct/outbound.go
+index cc44c13..f80b238 100644
+--- a/protocol/direct/outbound.go
++++ b/protocol/direct/outbound.go
+@@ -54,6 +54,7 @@ type Outbound struct {
+ 	isEmpty        bool
+ 	myAddresses    common.TypedValue[[]netip.Prefix]
+ 	icmpPort       *ping.Port
++	reject         *dialer.DestinationReject
+ }
+ 
+ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.DirectOutboundOptions) (adapter.Outbound, error) {
+@@ -61,7 +62,12 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
+ 	if options.Detour != "" {
+ 		return nil, E.New("`detour` is not supported in direct context")
+ 	}
++	reject, err := dialer.NewDestinationReject(options.Reject)
++	if err != nil {
++		return nil, err
++	}
+ 	outboundDialer, err := dialer.NewWithOptions(dialer.Options{
++		Reject:         reject,
+ 		Context:        ctx,
+ 		Options:        options.DialerOptions,
+ 		RemoteIsDomain: true,
+@@ -78,7 +84,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
+ 		//nolint:staticcheck
+ 		domainStrategy: C.DomainStrategy(options.DomainStrategy),
+ 		dialer:         outboundDialer.(parallelResolveDialer),
+-		isEmpty: reflect.DeepEqual(options.DialerOptions, option.DialerOptions{
++		reject:         reject,
++		isEmpty: reject == nil && reflect.DeepEqual(options.DialerOptions, option.DialerOptions{
+ 			AbstractDialerOptions: option.AbstractDialerOptions{UDPFragmentDefault: true},
+ 		}),
+ 	}
+@@ -187,6 +194,10 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
+ 	metadata.Outbound = h.Tag()
+ 	metadata.Destination = destination
+ 	h.logger.InfoContext(ctx, "outbound packet connection")
++	if h.reject != nil {
++		conn, _, err := h.listenPacketWithDestination(ctx, destination, true)
++		return conn, err
++	}
+ 	conn, err := h.dialer.ListenPacket(ctx, destination)
+ 	if err != nil {
+ 		return nil, err
+@@ -202,12 +213,24 @@ func (h *Outbound) ListenPacketWithDestination(ctx context.Context, destination
+ 	metadata.Outbound = h.Tag()
+ 	metadata.Destination = destination
+ 	h.logger.InfoContext(ctx, "outbound packet connection")
++	return h.listenPacketWithDestination(ctx, destination, !metadata.UDPDisableDomainUnmapping)
++}
++
++func (h *Outbound) packetConn(conn net.PacketConn) *iponly.PacketConn {
++	c := iponly.NewPacketConn(h.logger, conn)
++	if h.reject != nil {
++		c.CheckDestination = h.reject.Check
++	}
++	return c
++}
++
++func (h *Outbound) listenPacketWithDestination(ctx context.Context, destination M.Socksaddr, unmap bool) (net.PacketConn, netip.Addr, error) {
+ 	conn, destinationAddress, err := h.dialer.ListenPacketWithDestination(ctx, destination)
+ 	if err != nil {
+ 		return nil, netip.Addr{}, err
+ 	}
+-	packetConn := iponly.NewPacketConn(h.logger, conn)
+-	if destinationAddress.IsValid() && !metadata.UDPDisableDomainUnmapping {
++	packetConn := h.packetConn(conn)
++	if destinationAddress.IsValid() && unmap {
+ 		return bufio.NewNATPacketConn(packetConn, M.SocksaddrFrom(destinationAddress, destination.Port), destination), netip.Addr{}, nil
+ 	}
+ 	return packetConn, destinationAddress, nil
+@@ -215,6 +238,10 @@ func (h *Outbound) ListenPacketWithDestination(ctx context.Context, destination
+ 
+ func (h *Outbound) PreMatchFlow(network string, destination netip.Addr) adapter.PreMatchAction {
+ 	if network == N.NetworkICMP && h.icmpPort != nil {
++		// FakeIP pre-match probes flow support before supplying a resolved address.
++		if destination.IsValid() && h.reject != nil && h.reject.Blocked(destination) {
++			return adapter.PreMatchReject
++		}
+ 		if h.isMyLoopbackAddress(destination) {
+ 			h.logger.Error("reject ", network, " connection to ", destination, ": loopback connection to TUN range")
+ 			return adapter.PreMatchReject
+@@ -290,7 +317,7 @@ func (h *Outbound) ListenSerialNetworkPacket(ctx context.Context, destination M.
+ 	if err != nil {
+ 		return nil, netip.Addr{}, err
+ 	}
+-	return iponly.NewPacketConn(h.logger, conn), newDestination, nil
++	return h.packetConn(conn), newDestination, nil
+ }
+ 
+ func (h *Outbound) IsEmpty() bool {
+diff --git a/protocol/direct/reject_test.go b/protocol/direct/reject_test.go
+new file mode 100644
+index 0000000..06f6b13
+--- /dev/null
++++ b/protocol/direct/reject_test.go
+@@ -0,0 +1,51 @@
++package direct
++
++import (
++	"context"
++	"net/netip"
++	"testing"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/service"
++)
++
++type testTransports struct{ adapter.DNSTransportManager }
++
++func (testTransports) Transport(string) (adapter.DNSTransport, bool) { return nil, true }
++
++func TestDirectRejectPreMatch(t *testing.T) {
++	ctx := service.ContextWith[adapter.DNSTransportManager](context.Background(), testTransports{})
++	for _, enabled := range []bool{false, true} {
++		var opts option.DirectOutboundOptions
++		opts.DomainResolver = &option.DomainResolveOptions{Server: "test"}
++		if enabled {
++			opts.Reject = &option.DirectRejectOptions{IPIsPrivate: true}
++		}
++		out, err := NewOutbound(ctx, nil, log.NewNOPFactory().NewLogger("direct"), "direct", opts)
++		if err != nil {
++			t.Fatal(err)
++		}
++		h := out.(*Outbound)
++		if h.icmpPort == nil {
++			t.Fatal("missing ICMP port")
++		}
++		t.Cleanup(func() { h.icmpPort.Close() })
++		for _, network := range []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP} {
++			for _, ip := range []netip.Addr{{}, netip.MustParseAddr("8.8.8.8"), netip.IPv6Loopback()} {
++				want := adapter.PreMatchContinue
++				if network == N.NetworkICMP {
++					want = adapter.PreMatchFlow
++					if enabled && ip.IsLoopback() {
++						want = adapter.PreMatchReject
++					}
++				}
++				if got := h.PreMatchFlow(network, ip); got != want {
++					t.Errorf("enabled=%v %s %v: got %v want %v", enabled, network, ip, got, want)
++				}
++			}
++		}
++	}
++}
+diff --git a/protocol/group/urltest.go b/protocol/group/urltest.go
+index f4063a0..f392905 100644
+--- a/protocol/group/urltest.go
++++ b/protocol/group/urltest.go
+@@ -2,6 +2,7 @@ package group
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"io"
+ 	"maps"
+ 	"net"
+@@ -11,6 +12,7 @@ import (
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/adapter/outbound"
++	"github.com/sagernet/sing-box/common/dialer"
+ 	"github.com/sagernet/sing-box/common/interrupt"
+ 	"github.com/sagernet/sing-box/common/urltest"
+ 	C "github.com/sagernet/sing-box/constant"
+@@ -194,7 +196,7 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
+ 		return s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+ 	}
+ 	s.logger.ErrorContext(ctx, err)
+-	if !E.IsClosedOrCanceled(err) {
++	if !E.IsClosedOrCanceled(err) && !errors.Is(err, dialer.ErrDestinationRejected) {
+ 		s.group.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkName(network)))
+ 		s.PerformUpdateCheck()
+ 	}
+@@ -215,7 +217,7 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
+ 		return s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+ 	}
+ 	s.logger.ErrorContext(ctx, err)
+-	if !E.IsClosedOrCanceled(err) {
++	if !E.IsClosedOrCanceled(err) && !errors.Is(err, dialer.ErrDestinationRejected) {
+ 		s.group.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkUDP))
+ 		s.PerformUpdateCheck()
+ 	}
+diff --git a/route/conn.go b/route/conn.go
+index fe0fd3c..20ccbf5 100644
+--- a/route/conn.go
++++ b/route/conn.go
+@@ -288,7 +288,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
+ }
+ 
+ func (m *ConnectionManager) deleteURLTestHistory(chain []adapter.Outbound, err error) {
+-	if E.IsClosedOrCanceled(err) {
++	if E.IsClosedOrCanceled(err) || errors.Is(err, dialer.ErrDestinationRejected) {
+ 		return
+ 	}
+ 	urlTestGroups := common.FilterIsInstance(chain, func(it adapter.Outbound) (adapter.URLTestGroup, bool) {
