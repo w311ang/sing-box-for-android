@@ -1,0 +1,21 @@
+name: Signed Android
+on:
+  push:
+    branches: [ci-sfa-1.14.10]
+  workflow_dispatch:
+    inputs:
+      stock_runtime:
+        description: "跳过 Go CPU 修复，保留诊断日志"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  android:
+    uses: w311ang/sing-box/.github/workflows/sfa.yml@0cd1b93b293ed981bc065bf667ff9ef53c4baae8
+    with:
+      core_sha: '0cd1b93b293ed981bc065bf667ff9ef53c4baae8'
+      stock_runtime: ${{ inputs.stock_runtime || false }}
+    secrets:
+      KEYSTORE: ${{ secrets.KEYSTORE }}
+      LOCAL_PROPERTIES: ${{ secrets.LOCAL_PROPERTIES }}
