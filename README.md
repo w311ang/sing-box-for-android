@@ -1,11 +1,8 @@
-# SFA（去掉 NO_RETRY 的 fork）
+# SFA 1.14.10 定制客户端
 
-> 本分支 `no-retry-1.14.4` 基于上游 [SagerNet/sing-box-for-android](https://github.com/SagerNet/sing-box-for-android) 的提交
-> [`f87c2eb`](https://github.com/SagerNet/sing-box-for-android/commit/f87c2ebdb7e34754be751bb5e58926db2fed8f8c)（Bump version 1.14.4），
-> 也就是 sing-box 正式版 [v1.14.4](https://github.com/SagerNet/sing-box/tree/v1.14.4/clients) 中 `clients/android` 子模块固定的版本。
-> 这是非官方修改版，与 SagerNet 无关。
+本分支只维护 Android 客户端和版本信息。核心、工具链和编译流程见 [sing-box 定制分支](https://github.com/w311ang/sing-box/tree/sfa-1.14.10)。请从核心仓库检出其固定的 `clients/android` 子模块。签名构建由本仓库的 `ci-sfa-1.14.10` 分支调用核心工作流。
 
-## 为什么 fork
+### 让内网域名优先由内网 DNS 解析
 
 SFA 的 `local` DNS 服务器（`LocalResolver`）通过 Android 的 `DnsResolver.rawQuery` / `query` 把查询交给系统解析器，并且一直带着 `DnsResolver.FLAG_NO_RETRY`。
 
@@ -24,75 +21,9 @@ HyperOS / MIUI 会在 `system_server` 里（`miui-connectivity-service.jar` 的 
 
 去掉 `FLAG_NO_RETRY` 后，系统解析器恢复默认行为：按列表顺序询问，只有前面的服务器失败或超时才轮到后面的 114。
 
-## 改动
+### 避免系统备份中断 VPN
 
-### 1. 去掉 NO_RETRY
-
-`app/src/main/java/io/nekohasekai/sfa/bg/LocalResolver.kt` 中三次 `DnsResolver` 调用的 flags，从 `DnsResolver.FLAG_NO_RETRY` 改为 `0`：
-
-- `exchange()` 中的 `rawQuery`
-- `lookup()` 中指定类型的 `query`
-- `lookup()` 中不指定类型的 `query`
-
-副作用：上游服务器不通时，系统解析器会重试并依次尝试下一个，单次查询可能变慢（受系统的超时和重试次数控制）。
-
-### 2. 备份时不进受限模式（不再被 Google 备份杀掉）
-
-`app/src/main/AndroidManifest.xml` 的 `<application>` 中声明：
-
-```xml
-<property
-    android:name="android.app.backup.PROPERTY_USE_RESTRICTED_BACKUP_MODE"
-    android:value="false" />
-```
-
-原因：Google 备份（Auto Backup）做完整备份时，系统默认以"受限模式"拉起应用，备份结束后必须杀掉进程来重置这个状态（`BackupAgentConnectionManager.unbindAgent` → `killApplicationProcess`），正在运行的 VPN 也会随之断开，记录为 `SIGNALED 9`、无 description。由 GMS 主动发起的备份不检查应用是否在前台，所以 VPN 开着也照杀。
-
-Android 16 起应用可以通过上述属性选择不进受限模式（见 Google issue [381899617](https://issuetracker.google.com/issues/381899617)），此时备份代理直接在运行中的进程里执行，备份后不杀进程，备份照常进行。没有声明时，`targetSdk ≥ 36` 的应用由备份通道（GMS）下发的名单决定，`targetSdk < 36` 一律进受限模式。Android 15 及以下忽略该属性。
-
-备份内容不变（仍只有 `profiles.db`、`settings.db`、`configs`）。不进受限模式时会正常加载 `Application`，`onCreate` 中没有自动启动 VPN 等副作用。
-
-包名仍是 `io.nekohasekai.sfa`。自行签名的 APK 与官方版签名不同，需要先卸载官方版（数据会丢失，请先导出配置）。
-
-## 编译
-
-以下流程整理自 sing-box v1.14.4 的 `Makefile` 和 `.github/workflows/build.yml`（`build_android_library` / `build_android` 两个 job）。SFA 仓库本身不包含 CI，也不包含 libbox。
-
-### 1. 环境
-
-- Go `1.26.10`（`version.properties` 中的 `GO_VERSION`）
-- JDK 17（CI 使用 Temurin 17）
-- Android SDK（compileSdk 37）、NDK r28（`28.0.13004108`），设置 `ANDROID_NDK_HOME`
-
-### 2. 编译 libbox.aar（在 sing-box 主仓库中）
-
-```sh
-git clone -b v1.14.4 https://github.com/SagerNet/sing-box
-cd sing-box
-make lib_install                       # 安装 sagernet/gomobile、gobind v0.1.13
-export PATH="$PATH:$(go env GOPATH)/bin"
-make lib_android                       # 即 go run ./cmd/internal/build_libbox -target android
-# 生成 libbox.aar 与 libbox-legacy.aar
-```
-
-CI 是按架构（`-platform android/arm64` 等）分别编译，再用 `go run ./cmd/internal/merge_aar` 合并。本地直接 `make lib_android` 会一次编出全部架构。
-
-### 3. 编译 APK（在本仓库中）
-
-```sh
-mkdir -p app/libs
-cp /path/to/sing-box/libbox.aar /path/to/sing-box/libbox-legacy.aar app/libs/
-./gradlew :app:assembleOtherRelease        # Android 7+，输出 app/build/outputs/apk/other/release/
-./gradlew :app:assembleOtherLegacyRelease  # Android 5/6 版本
-```
-
-release 构建需要签名：把 keystore 放到 `app/release.keystore`，并在 `local.properties` 中写入
-`KEYSTORE_PASS`、`ALIAS_NAME`、`ALIAS_PASS`（或把整个 properties 文件 base64 后放进环境变量 `LOCAL_PROPERTIES`，CI 就是这么做的）。
-不想配置签名可以用 `./gradlew :app:assembleOtherDebug`，生成调试签名的 APK。
-
-上游 CI 还会运行 `go run ./cmd/internal/update_android_version --ci` 根据 git 标签改写 `version.properties`；本分支已经是 `1.14.4`（versionCode 746），无需执行。
-
----
+在 Android 16 上，Google 自动备份可能让 SFA 进入受限备份模式，备份结束时系统会终止应用进程，正在使用的 VPN 也随之断开。本分支让备份在正常应用进程中执行，保留原有备份内容，避免因备份中断连接。
 
 # SFA
 
