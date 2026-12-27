@@ -1,6 +1,6 @@
-# SFA 1.14.11 定制客户端
+# SFA 定制客户端
 
-本分支只维护 Android 客户端和版本信息。核心、工具链和编译流程见 [sing-box 定制分支](https://github.com/w311ang/sing-box/tree/sfa-1.14.11)。请从核心仓库检出其固定的 `clients/android` 子模块。签名构建由本仓库的 `ci-sfa-1.14.11` 分支调用核心工作流。
+本分支维护 Android 客户端和版本信息。[sing-box stable](https://github.com/w311ang/sing-box/tree/stable) 负责构建和签名。合并正式版对应的客户端改动后，同步更新核心仓库的 clients/android 子模块指针。
 
 ### 让内网域名优先由内网 DNS 解析
 
